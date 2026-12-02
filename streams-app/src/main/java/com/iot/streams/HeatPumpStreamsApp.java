@@ -19,6 +19,7 @@ import org.apache.kafka.streams.kstream.KStream;
 import org.apache.kafka.streams.kstream.KTable;
 import org.apache.kafka.streams.kstream.Materialized;
 import org.apache.kafka.streams.kstream.Produced;
+import org.apache.kafka.streams.kstream.Repartitioned;
 import org.apache.kafka.streams.kstream.Transformer;
 import org.apache.kafka.streams.kstream.TransformerSupplier;
 import org.apache.kafka.streams.processor.ProcessorContext;
@@ -63,10 +64,13 @@ public class HeatPumpStreamsApp {
         String commandsTopic = System.getenv().getOrDefault("KAFKA_COMMANDS_TOPIC", "heatpump-commands");
         String statsTopic = System.getenv().getOrDefault("KAFKA_STATS_TOPIC", "home-statistics");
         String billTopic = System.getenv().getOrDefault("KAFKA_BILL_TOPIC", "energy-bill");
+        String leaderboardTopic = System.getenv().getOrDefault("KAFKA_LEADERBOARD_TOPIC", "leaderboard");
         int errorThreshold = Integer.parseInt(System.getenv().getOrDefault("ERROR_THRESHOLD", "3"));
         long actuateSleepMs = Long.parseLong(System.getenv().getOrDefault("ACTUATE_SLEEP_MS", "0"));
         int numStreamThreads = Integer.parseInt(System.getenv().getOrDefault("NUM_STREAM_THREADS", "1"));
         String maxPollIntervalMs = System.getenv().getOrDefault("MAX_POLL_INTERVAL_MS", "");
+        long leaderboardIntervalSeconds =
+                Long.parseLong(System.getenv().getOrDefault("LEADERBOARD_INTERVAL_SECONDS", "1440"));
 
         double pumpPowerKw = Double.parseDouble(System.getenv().getOrDefault("HEATPUMP_POWER_KW", "2.0"));
         double pricePerKwh = Double.parseDouble(System.getenv().getOrDefault("ENERGY_PRICE_PER_KWH", "0.18"));
@@ -254,7 +258,8 @@ public class HeatPumpStreamsApp {
                         return false;
                     }
                 })
-                .selectKey((k, json) -> extractUser(k, json));
+                .selectKey((k, json) -> extractUser(k, json))
+                .repartition(Repartitioned.with(Serdes.String(), Serdes.String()));
 
         String pumpStateStoreName = "heatpump-last-state-store";
         builder.addStateStore(
@@ -265,11 +270,13 @@ public class HeatPumpStreamsApp {
                 )
         );
 
-        KStream<String, String> commandStream = tempCleanByUser
+        KStream<String, String> joinedReadings = tempCleanByUser
                 .leftJoin(
                         userSettingsTable,
                         HeatPumpStreamsApp::buildJoinedPayload
-                )
+                );
+
+        KStream<String, String> commandStream = joinedReadings
                 .processValues(new ActuateProcessorSupplier(pumpStateStoreName, actuateSleepMs), pumpStateStoreName)
                 .filter((k, cmdJson) -> cmdJson != null);
 
@@ -303,6 +310,7 @@ public class HeatPumpStreamsApp {
 
         KStream<String, String> billStream = cleanStream
                 .selectKey((key, json) -> extractUser(key, json))
+                .repartition(Repartitioned.with(Serdes.String(), Serdes.String()))
                 .processValues(
                         new EnergyBillProcessorSupplier(billStoreName, pumpPowerKw, pricePerKwh, reportIntervalHours),
                         billStoreName
@@ -310,6 +318,39 @@ public class HeatPumpStreamsApp {
                 .filter((k, billJson) -> billJson != null);
 
         billStream.to(billTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        String comfortStoreName = "comfort-counts-store";
+        builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(comfortStoreName),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+        );
+        KStream<String, String> comfortStream = joinedReadings
+                .processValues(new ComfortProcessorSupplier(comfortStoreName), comfortStoreName)
+                .filter((key, value) -> value != null);
+
+        String leaderboardStoreName = "leaderboard-store";
+        builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(leaderboardStoreName),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+        );
+        KStream<String, String> leaderboardInputs = billStream
+                .mapValues(value -> leaderboardEvent("cost", value))
+                .merge(comfortStream.mapValues(value -> leaderboardEvent("comfort", value)))
+                .selectKey((key, value) -> "all")
+                .repartition(Repartitioned.with(Serdes.String(), Serdes.String()));
+
+        leaderboardInputs
+                .transform(
+                        new LeaderboardProcessorSupplier(leaderboardStoreName, leaderboardIntervalSeconds),
+                        leaderboardStoreName
+                )
+                .to(leaderboardTopic, Produced.with(Serdes.String(), Serdes.String()));
 
         Topology topology = builder.build();
         System.out.println("=== TOPOLOGY DESCRIBE ===");
@@ -648,6 +689,33 @@ public class HeatPumpStreamsApp {
         return wrapper.toString();
     }
 
+    private static double[] temperatureRange(JsonNode settings, String mode) {
+        if (settings != null && settings.has("min") && settings.get("min").isNumber()
+                && settings.has("max") && settings.get("max").isNumber()) {
+            return new double[]{settings.get("min").asDouble(), settings.get("max").asDouble()};
+        }
+        if (settings != null && settings.has("target_temp") && settings.get("target_temp").isNumber()) {
+            double min = settings.get("target_temp").asDouble();
+            return new double[]{min, min + 1.0};
+        }
+        return switch (mode) {
+            case "eco" -> new double[]{17.0, 20.0};
+            case "away" -> new double[]{12.0, 14.0};
+            default -> new double[]{20.0, 25.0};
+        };
+    }
+
+    private static String leaderboardEvent(String type, String payload) {
+        try {
+            ObjectNode event = MAPPER.createObjectNode();
+            event.put("type", type);
+            event.set("data", MAPPER.readTree(payload));
+            return event.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not format leaderboard input", e);
+        }
+    }
+
     public static class ActuateProcessorSupplier implements FixedKeyProcessorSupplier<String, String, String> {
         private final String storeName;
         private final long sleepMs;
@@ -699,25 +767,9 @@ public class HeatPumpStreamsApp {
                                 ? settings.get("mode").asText().toLowerCase()
                                 : "comfort";
 
-                        double minTemp;
-                        double maxTemp;
-                        if (settings != null && settings.has("min") && settings.get("min").isNumber()
-                                && settings.has("max") && settings.get("max").isNumber()) {
-                            minTemp = settings.get("min").asDouble();
-                            maxTemp = settings.get("max").asDouble();
-                        } else if (settings != null && settings.has("target_temp")
-                                && settings.get("target_temp").isNumber()) {
-                            minTemp = settings.get("target_temp").asDouble();
-                            maxTemp = minTemp + 1.0;
-                        } else {
-                            double[] range = switch (mode) {
-                                case "eco" -> new double[]{17.0, 20.0};
-                                case "away" -> new double[]{12.0, 14.0};
-                                default -> new double[]{20.0, 25.0};
-                            };
-                            minTemp = range[0];
-                            maxTemp = range[1];
-                        }
+                        double[] range = temperatureRange(settings, mode);
+                        double minTemp = range[0];
+                        double maxTemp = range[1];
 
                         String roomStateKey = user + "/" + room;
                         String prevState = stateStore.get(roomStateKey);
@@ -852,6 +904,199 @@ public class HeatPumpStreamsApp {
                     } catch (Exception e) {
                         System.out.println("[STATS_ERR] " + e.getMessage());
                     }
+                }
+            };
+        }
+    }
+
+    public static class ComfortProcessorSupplier implements FixedKeyProcessorSupplier<String, String, String> {
+        private final String storeName;
+
+        public ComfortProcessorSupplier(String storeName) {
+            this.storeName = storeName;
+        }
+
+        @Override
+        public FixedKeyProcessor<String, String, String> get() {
+            return new FixedKeyProcessor<>() {
+                private FixedKeyProcessorContext<String, String> context;
+                private KeyValueStore<String, String> comfortStore;
+
+                @Override
+                public void init(FixedKeyProcessorContext<String, String> context) {
+                    this.context = context;
+                    this.comfortStore = context.getStateStore(storeName);
+                }
+
+                @Override
+                public void process(FixedKeyRecord<String, String> record) {
+                    try {
+                        JsonNode joined = MAPPER.readTree(record.value());
+                        JsonNode reading = joined.path("reading");
+                        JsonNode settings = joined.path("settings");
+                        if (!reading.has("value") || !reading.get("value").isNumber()) {
+                            return;
+                        }
+                        String user = reading.path("user").asText(record.key());
+                        String day = extractSimulatedDay(reading.toString(), record.timestamp());
+                        String mode = settings.path("mode").asText("comfort").toLowerCase();
+                        double[] range = temperatureRange(settings, mode);
+                        double temperature = reading.get("value").asDouble();
+                        String storeKey = user + "|" + day;
+
+                        int totalCount = 0;
+                        int comfortCount = 0;
+                        String existing = comfortStore.get(storeKey);
+                        if (existing != null) {
+                            JsonNode previous = MAPPER.readTree(existing);
+                            totalCount = previous.path("total_count").asInt();
+                            comfortCount = previous.path("comfort_count").asInt();
+                        }
+                        totalCount++;
+                        if (temperature >= range[0] && temperature <= range[1]) {
+                            comfortCount++;
+                        }
+                        double comfortPct = totalCount == 0 ? 0.0 : comfortCount * 100.0 / totalCount;
+
+                        ObjectNode updated = MAPPER.createObjectNode();
+                        updated.put("user", user);
+                        updated.put("day", day);
+                        updated.put("total_count", totalCount);
+                        updated.put("comfort_count", comfortCount);
+                        updated.put("comfort_pct", comfortPct);
+                        comfortStore.put(storeKey, updated.toString());
+                        context.forward(record.withValue(updated.toString()));
+                    } catch (Exception e) {
+                        System.err.println("[COMFORT_ERR] " + e.getMessage());
+                    }
+                }
+            };
+        }
+    }
+
+    public static class LeaderboardProcessorSupplier
+            implements TransformerSupplier<String, String, KeyValue<String, String>> {
+        private final String storeName;
+        private final long intervalSeconds;
+
+        public LeaderboardProcessorSupplier(String storeName, long intervalSeconds) {
+            this.storeName = storeName;
+            this.intervalSeconds = intervalSeconds;
+        }
+
+        @Override
+        public Transformer<String, String, KeyValue<String, String>> get() {
+            return new Transformer<>() {
+                private ProcessorContext context;
+                private KeyValueStore<String, String> leaderboardStore;
+
+                @Override
+                public void init(ProcessorContext context) {
+                    this.context = context;
+                    this.leaderboardStore = context.getStateStore(storeName);
+                    context.schedule(Duration.ofSeconds(intervalSeconds), PunctuationType.WALL_CLOCK_TIME, now -> publish());
+                }
+
+                @Override
+                public KeyValue<String, String> transform(String key, String value) {
+                    try {
+                        JsonNode event = MAPPER.readTree(value);
+                        JsonNode data = event.path("data");
+                        String type = event.path("type").asText();
+                        String user = data.path("user").asText();
+                        String day = data.path("day").asText();
+                        if (user.isBlank() || day.isBlank()) {
+                            return null;
+                        }
+
+                        String storeKey = day + "|" + user;
+                        ObjectNode updated = MAPPER.createObjectNode();
+                        String existing = leaderboardStore.get(storeKey);
+                        if (existing != null) {
+                            updated.setAll((ObjectNode) MAPPER.readTree(existing));
+                        }
+                        updated.put("day", day);
+                        updated.put("user", user);
+                        if ("cost".equals(type) && data.has("total_cost") && data.get("total_cost").isNumber()) {
+                            updated.put("total_cost", data.get("total_cost").asDouble());
+                        } else if ("comfort".equals(type) && data.has("comfort_pct")
+                                && data.get("comfort_pct").isNumber()) {
+                            updated.put("comfort_pct", data.get("comfort_pct").asDouble());
+                        }
+                        leaderboardStore.put(storeKey, updated.toString());
+                    } catch (Exception e) {
+                        System.err.println("[LEADERBOARD_ERR] " + e.getMessage());
+                    }
+                    return null;
+                }
+
+                private void publish() {
+                    try {
+                        java.util.List<JsonNode> users = new java.util.ArrayList<>();
+                        String latestDay = null;
+                        try (KeyValueIterator<String, String> entries = leaderboardStore.all()) {
+                            while (entries.hasNext()) {
+                                JsonNode user = MAPPER.readTree(entries.next().value);
+                                String day = user.path("day").asText();
+                                users.add(user);
+                                if (latestDay == null || day.compareTo(latestDay) > 0) {
+                                    latestDay = day;
+                                }
+                            }
+                        }
+                        if (latestDay == null) {
+                            return;
+                        }
+
+                        java.util.List<JsonNode> costRanking = new java.util.ArrayList<>();
+                        java.util.List<JsonNode> comfortRanking = new java.util.ArrayList<>();
+                        for (JsonNode user : users) {
+                            if (!latestDay.equals(user.path("day").asText())) {
+                                continue;
+                            }
+                            if (user.path("total_cost").isNumber()) {
+                                costRanking.add(user);
+                            }
+                            if (user.path("comfort_pct").isNumber()) {
+                                comfortRanking.add(user);
+                            }
+                        }
+                        costRanking.sort(java.util.Comparator
+                                .comparingDouble((JsonNode user) -> user.path("total_cost").asDouble())
+                                .thenComparing(user -> user.path("user").asText()));
+                        comfortRanking.sort(java.util.Comparator
+                                .comparingDouble((JsonNode user) -> user.path("comfort_pct").asDouble())
+                                .reversed()
+                                .thenComparing(user -> user.path("user").asText()));
+
+                        ObjectNode result = MAPPER.createObjectNode();
+                        result.put("day", latestDay);
+                        com.fasterxml.jackson.databind.node.ArrayNode byCost = result.putArray("by_cost");
+                        for (int i = 0; i < costRanking.size(); i++) {
+                            JsonNode user = costRanking.get(i);
+                            ObjectNode row = byCost.addObject();
+                            row.put("rank", i + 1);
+                            row.put("user", user.path("user").asText());
+                            row.put("total_cost", user.path("total_cost").asDouble());
+                        }
+                        com.fasterxml.jackson.databind.node.ArrayNode byComfort = result.putArray("by_comfort");
+                        for (int i = 0; i < comfortRanking.size(); i++) {
+                            JsonNode user = comfortRanking.get(i);
+                            ObjectNode row = byComfort.addObject();
+                            row.put("rank", i + 1);
+                            row.put("user", user.path("user").asText());
+                            row.put("comfort_pct", user.path("comfort_pct").asDouble());
+                        }
+                        result.put("timestamp", Instant.now().toString());
+                        System.out.println("[LEADERBOARD] " + result);
+                        context.forward("all", result.toString());
+                    } catch (Exception e) {
+                        System.err.println("[LEADERBOARD_ERR] " + e.getMessage());
+                    }
+                }
+
+                @Override
+                public void close() {
                 }
             };
         }
