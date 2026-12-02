@@ -45,7 +45,39 @@
       KAFKA_CLEAN_TOPIC: clean-readings
       KAFKA_ALERT_TOPIC: sensor-alerts
       ERROR_THRESHOLD: "3"
-      ACTUATE_SLEEP_MS: "0"
+      ACTUATE_SLEEP_MS: "${ACTUATE_SLEEP_MS:-0}"
+      NUM_STREAM_THREADS: "${NUM_STREAM_THREADS:-1}"
+      MAX_POLL_INTERVAL_MS: "${MAX_POLL_INTERVAL_MS:-}"
+      LEADERBOARD_INTERVAL_SECONDS: "${LEADERBOARD_INTERVAL_SECONDS:-1440}"
+      INFLUXDB_URL: http://influxdb:8086
+      INFLUXDB_ORG: iot-org
+      INFLUXDB_BUCKET: iot-bucket
+      INFLUXDB_TOKEN: my-super-secret-iot-token
+
+  streams-app-2:
+    build:
+      context: ./streams-app
+    container_name: streams-app-2
+    profiles:
+      - scaling
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      influxdb:
+        condition: service_healthy
+    networks:
+      - internal_net
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_APPLICATION_ID: heatpump-streams-app-v2
+      KAFKA_RAW_TOPIC: raw-readings
+      KAFKA_CLEAN_TOPIC: clean-readings
+      KAFKA_ALERT_TOPIC: sensor-alerts
+      ERROR_THRESHOLD: "3"
+      ACTUATE_SLEEP_MS: "${ACTUATE_SLEEP_MS:-0}"
       NUM_STREAM_THREADS: "${NUM_STREAM_THREADS:-1}"
       MAX_POLL_INTERVAL_MS: "${MAX_POLL_INTERVAL_MS:-}"
       LEADERBOARD_INTERVAL_SECONDS: "${LEADERBOARD_INTERVAL_SECONDS:-1440}"
