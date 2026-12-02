@@ -220,6 +220,25 @@
     networks:
       - internal_net
 
+  storage:
+    build: storage
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      INFLUXDB_URL: http://influxdb:8086
+      INFLUXDB_ORG: iot-org
+      INFLUXDB_BUCKET: iot-bucket
+      INFLUXDB_TOKEN: my-super-secret-iot-token
+    depends_on:
+      kafka:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - internal_net
+
 networks:
   internal_net:
     driver: bridge
