@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 streams-app/target/
 **/target/
+streams-app/dependency-reduced-pom.xml

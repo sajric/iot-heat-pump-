@@ -1,4 +1,23 @@
 ﻿services:
+  kafka-init:
+    image: apache/kafka:3.8.0
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        for topic in raw-readings clean-readings sensor-alerts heatpump-commands home-statistics energy-bill; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions 1 --replication-factor 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic user-settings --partitions 1 --replication-factor 1 --config cleanup.policy=compact
+        /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:9092 --entity-type topics --entity-name user-settings --alter --add-config cleanup.policy=compact
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - internal_net
+
   streams-app:
     build:
       context: ./streams-app
@@ -7,6 +26,8 @@
     depends_on:
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       influxdb:
         condition: service_healthy
     networks:
@@ -168,6 +189,19 @@
       kafka:
         condition: service_healthy
       influxdb:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+  commander:
+    build: commander
+    environment:
+      MQTT_HOST: mosquitto
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     networks:
       - internal_net

@@ -32,7 +32,10 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 
@@ -350,7 +353,7 @@ public class HeatPumpStreamsApp {
                         } else {
                             targetTemp = switch (mode) {
                                 case "eco" -> 18.0;
-                                case "away" -> 15.0;
+                                case "away" -> 12.0;
                                 default -> 21.0;
                             };
                         }
@@ -591,14 +594,19 @@ public class HeatPumpStreamsApp {
                     return;
                 }
 
-                long tsNanos = Instant.now().getEpochSecond() * 1_000_000_000L + Instant.now().getNano();
+                Instant timestamp = Instant.now();
                 if (node.hasNonNull("timestamp")) {
                     try {
-                        Instant parsed = OffsetDateTime.parse(node.get("timestamp").asText()).toInstant();
-                        tsNanos = parsed.getEpochSecond() * 1_000_000_000L + parsed.getNano();
-                    } catch (Exception ignored) {
+                        timestamp = OffsetDateTime.parse(node.get("timestamp").asText()).toInstant();
+                    } catch (DateTimeParseException offsetParseError) {
+                        try {
+                            timestamp = LocalDateTime.parse(node.get("timestamp").asText()).toInstant(ZoneOffset.UTC);
+                        } catch (DateTimeParseException localParseError) {
+                            timestamp = Instant.now();
+                        }
                     }
                 }
+                long tsNanos = timestamp.getEpochSecond() * 1_000_000_000L + timestamp.getNano();
 
                 String line = String.format(
                         "clean_readings,user=%s,room=%s,event_type=%s %s %d",
