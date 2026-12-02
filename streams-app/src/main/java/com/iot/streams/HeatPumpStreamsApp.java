@@ -3,6 +3,7 @@ package com.iot.streams;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.Serde;
 import org.apache.kafka.common.serialization.Serdes;
@@ -56,6 +57,8 @@ public class HeatPumpStreamsApp {
         String billTopic = System.getenv().getOrDefault("KAFKA_BILL_TOPIC", "energy-bill");
         int errorThreshold = Integer.parseInt(System.getenv().getOrDefault("ERROR_THRESHOLD", "3"));
         long actuateSleepMs = Long.parseLong(System.getenv().getOrDefault("ACTUATE_SLEEP_MS", "0"));
+        int numStreamThreads = Integer.parseInt(System.getenv().getOrDefault("NUM_STREAM_THREADS", "1"));
+        String maxPollIntervalMs = System.getenv().getOrDefault("MAX_POLL_INTERVAL_MS", "");
 
         double pumpPowerKw = Double.parseDouble(System.getenv().getOrDefault("HEATPUMP_POWER_KW", "2.5"));
         double pricePerKwh = Double.parseDouble(System.getenv().getOrDefault("ENERGY_PRICE_PER_KWH", "0.18"));
@@ -75,6 +78,13 @@ public class HeatPumpStreamsApp {
         props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG, Serdes.String().getClass());
         props.put(StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG, Serdes.String().getClass());
+        props.put(StreamsConfig.NUM_STREAM_THREADS_CONFIG, numStreamThreads);
+        if (!maxPollIntervalMs.isBlank()) {
+            props.put(
+                    StreamsConfig.consumerPrefix(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG),
+                    Integer.parseInt(maxPollIntervalMs)
+            );
+        }
 
         StreamsBuilder builder = new StreamsBuilder();
 

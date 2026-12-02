@@ -6,11 +6,17 @@
       - -c
       - |
         set -e
-        for topic in raw-readings clean-readings sensor-alerts heatpump-commands home-statistics energy-bill; do
-          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions 1 --replication-factor 1
+        partitions="$${TOPIC_PARTITIONS:-3}"
+        for topic in raw-readings clean-readings sensor-alerts user-settings heatpump-commands home-statistics energy-bill alerts sensor-health leaderboard; do
+          if [ "$$topic" = "user-settings" ]; then
+            /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions "$$partitions" --replication-factor 1 --config cleanup.policy=compact
+          else
+            /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions "$$partitions" --replication-factor 1
+          fi
         done
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic user-settings --partitions 1 --replication-factor 1 --config cleanup.policy=compact
         /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:9092 --entity-type topics --entity-name user-settings --alter --add-config cleanup.policy=compact
+    environment:
+      TOPIC_PARTITIONS: "${TOPIC_PARTITIONS:-3}"
     restart: "no"
     depends_on:
       kafka:
@@ -40,6 +46,8 @@
       KAFKA_ALERT_TOPIC: sensor-alerts
       ERROR_THRESHOLD: "3"
       ACTUATE_SLEEP_MS: "0"
+      NUM_STREAM_THREADS: "${NUM_STREAM_THREADS:-1}"
+      MAX_POLL_INTERVAL_MS: "${MAX_POLL_INTERVAL_MS:-}"
       INFLUXDB_URL: http://influxdb:8086
       INFLUXDB_ORG: iot-org
       INFLUXDB_BUCKET: iot-bucket
@@ -191,6 +199,8 @@
         condition: service_healthy
       influxdb:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     networks:
       - internal_net
 
@@ -204,6 +214,8 @@
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     networks:
       - internal_net
 
