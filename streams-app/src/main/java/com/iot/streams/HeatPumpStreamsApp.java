@@ -27,6 +27,7 @@ import org.apache.kafka.streams.processor.api.FixedKeyProcessorContext;
 import org.apache.kafka.streams.processor.api.FixedKeyProcessorSupplier;
 import org.apache.kafka.streams.processor.api.FixedKeyRecord;
 import org.apache.kafka.streams.state.KeyValueStore;
+import org.apache.kafka.streams.state.KeyValueIterator;
 import org.apache.kafka.streams.state.Stores;
 
 import java.net.URI;
@@ -360,6 +361,24 @@ public class HeatPumpStreamsApp {
         return fallback.atZone(ZoneOffset.UTC).toLocalDate().toString();
     }
 
+    private static String extractSimulatedHour(JsonNode reading) {
+        if (reading.hasNonNull("timestamp")) {
+            String timestamp = reading.get("timestamp").asText();
+            try {
+                return LocalDateTime.parse(timestamp).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH"));
+            } catch (DateTimeParseException localParseError) {
+                try {
+                    return OffsetDateTime.parse(timestamp).toLocalDateTime()
+                            .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH"));
+                } catch (DateTimeParseException offsetParseError) {
+                    System.out.println("[STATS_WARN] Invalid simulated timestamp: " + timestamp);
+                }
+            }
+        }
+        return LocalDateTime.now(ZoneOffset.UTC)
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH"));
+    }
+
     private static String extractUser(String key, String json) {
         try {
             JsonNode n = MAPPER.readTree(json);
@@ -535,8 +554,26 @@ public class HeatPumpStreamsApp {
                         }
                         double temp = reading.get("value").asDouble();
                         String room = reading.hasNonNull("room") ? reading.get("room").asText() : "unknown";
+                        String window = extractSimulatedHour(reading);
+                        String statsKey = userKey + "|" + window;
 
-                        String existing = statsStore.get(userKey);
+                        String prefix = userKey + "|";
+                        java.util.List<String> olderKeys = new java.util.ArrayList<>();
+                        try (KeyValueIterator<String, String> entries =
+                                     statsStore.range(prefix, prefix + Character.MAX_VALUE)) {
+                            while (entries.hasNext()) {
+                                String existingKey = entries.next().key;
+                                String existingWindow = existingKey.substring(prefix.length());
+                                if (existingWindow.compareTo(window) < 0) {
+                                    olderKeys.add(existingKey);
+                                }
+                            }
+                        }
+                        for (String olderKey : olderKeys) {
+                            statsStore.delete(olderKey);
+                        }
+
+                        String existing = statsStore.get(statsKey);
                         int count = 0;
                         double sum = 0.0;
                         Double minRaw = null;
@@ -570,9 +607,10 @@ public class HeatPumpStreamsApp {
                         updated.put("avg_temp", Math.round(avg * 100.0) / 100.0);
                         updated.put("min_temp", Math.round(minRaw * 100.0) / 100.0);
                         updated.put("max_temp", Math.round(maxRaw * 100.0) / 100.0);
+                        updated.put("window", window);
                         updated.put("timestamp", Instant.now().toString());
 
-                        statsStore.put(userKey, updated.toString());
+                        statsStore.put(statsKey, updated.toString());
                         String out = updated.toString();
                         System.out.println("[STATS] key=" + userKey + " " + out);
                         context.forward(record.withValue(out));
