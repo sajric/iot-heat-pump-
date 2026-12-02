@@ -1,8 +1,0 @@
-classpath:C:\Users\Amina\.m2\repository\org\apache\kafka\kafka-streams\3.8.0\kafka-streams-3.8.0.jar	2019661:1721724448000
-classpath:C:\Users\Amina\.m2\repository\org\apache\kafka\kafka-clients\3.8.0\kafka-clients-3.8.0.jar	8283066:1721724350000
-classpath:C:\Users\Amina\.m2\repository\org\rocksdb\rocksdbjni\7.9.2\rocksdbjni-7.9.2.jar	58000372:1674121106000
-classpath:C:\Users\Amina\.m2\repository\org\slf4j\slf4j-api\1.7.36\slf4j-api-1.7.36.jar	41125:1791566834106
-classpath:C:\Users\Amina\.m2\repository\com\fasterxml\jackson\core\jackson-annotations\2.16.2\jackson-annotations-2.16.2.jar	78481:1710009362000
-classpath:C:\Users\Amina\.m2\repository\com\fasterxml\jackson\core\jackson-databind\2.17.2\jackson-databind-2.17.2.jar	1649454:1720199754000
-classpath:C:\Users\Amina\.m2\repository\com\fasterxml\jackson\core\jackson-core\2.17.2\jackson-core-2.17.2.jar	581927:1720199024000
-classpath:C:\Users\Amina\.m2\repository\org\slf4j\slf4j-simple\2.0.13\slf4j-simple-2.0.13.jar	15703:1712931856000
