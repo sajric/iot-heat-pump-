@@ -65,7 +65,7 @@ def connect_kafka():
             )
             consumer = KafkaConsumer(
                 "heatpump-commands",
-                "sensor-alerts",
+                "alerts",
                 bootstrap_servers=kafka_bootstrap,
                 group_id="commander",
                 auto_offset_reset="latest",
@@ -135,7 +135,7 @@ def main():
                         try:
                             if message.topic == "heatpump-commands":
                                 publish_command(client, message)
-                            elif message.topic == "sensor-alerts":
+                            elif message.topic == "alerts":
                                 publish_alert(client, message)
                         except (
                             AttributeError,

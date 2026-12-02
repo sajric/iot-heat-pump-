@@ -22,6 +22,7 @@ import org.apache.kafka.streams.kstream.Produced;
 import org.apache.kafka.streams.kstream.Transformer;
 import org.apache.kafka.streams.kstream.TransformerSupplier;
 import org.apache.kafka.streams.processor.ProcessorContext;
+import org.apache.kafka.streams.processor.PunctuationType;
 import org.apache.kafka.streams.processor.api.FixedKeyProcessor;
 import org.apache.kafka.streams.processor.api.FixedKeyProcessorContext;
 import org.apache.kafka.streams.processor.api.FixedKeyProcessorSupplier;
@@ -56,6 +57,7 @@ public class HeatPumpStreamsApp {
         String rawTopic = System.getenv().getOrDefault("KAFKA_RAW_TOPIC", "raw-readings");
         String cleanTopic = System.getenv().getOrDefault("KAFKA_CLEAN_TOPIC", "clean-readings");
         String alertTopic = System.getenv().getOrDefault("KAFKA_ALERT_TOPIC", "sensor-alerts");
+        String unifiedAlertTopic = System.getenv().getOrDefault("KAFKA_UNIFIED_ALERT_TOPIC", "alerts");
         String sensorHealthTopic = System.getenv().getOrDefault("KAFKA_SENSOR_HEALTH_TOPIC", "sensor-health");
         String settingsTopic = System.getenv().getOrDefault("KAFKA_USER_SETTINGS_TOPIC", "user-settings");
         String commandsTopic = System.getenv().getOrDefault("KAFKA_COMMANDS_TOPIC", "heatpump-commands");
@@ -99,6 +101,18 @@ public class HeatPumpStreamsApp {
                 Consumed.with(Serdes.String(), Serdes.String())
         );
 
+        String sensorLastSeenStoreName = "sensor-last-seen-store";
+        builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(sensorLastSeenStoreName),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+        );
+        rawStream.transform(new DeadSensorAlertSupplier(sensorLastSeenStoreName), sensorLastSeenStoreName)
+                .filter((key, alert) -> alert != null)
+                .to(unifiedAlertTopic, Produced.with(Serdes.String(), Serdes.String()));
+
         KStream<String, ValidationResult> validatedStream = rawStream.transform(
                 new TransformerSupplier<>() {
                     @Override
@@ -134,6 +148,20 @@ public class HeatPumpStreamsApp {
 
         cleanStream.to(cleanTopic, Produced.with(Serdes.String(), Serdes.String()));
 
+        String rangeStateStoreName = "range-state-store";
+        builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(rangeStateStoreName),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+        );
+        cleanStream
+                .filter((key, json) -> isTemperatureReading(json))
+                .processValues(new RangeAlertProcessorSupplier(rangeStateStoreName), rangeStateStoreName)
+                .filter((key, alert) -> alert != null)
+                .to(unifiedAlertTopic, Produced.with(Serdes.String(), Serdes.String()));
+
         // P2: Brojac gresaka i alarm praga
         KStream<String, ValidationResult> invalidStream = validatedStream
                 .filter((k, res) -> res != null && !res.valid);
@@ -166,6 +194,29 @@ public class HeatPumpStreamsApp {
                 });
 
         alertsStream.to(alertTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        alertsStream
+                .map((key, json) -> {
+                    try {
+                        JsonNode source = MAPPER.readTree(json);
+                        String sensorKey = source.path("key").asText(key);
+                        String[] parts = sensorKey.split("/", 2);
+                        ObjectNode alert = MAPPER.createObjectNode();
+                        alert.put("type", "NEEDS_MAINTENANCE");
+                        alert.put("user", parts.length > 0 ? parts[0] : "unknown");
+                        alert.put("room", parts.length > 1 ? parts[1] : "unknown");
+                        alert.put("message", "Sensor error threshold exceeded");
+                        alert.put("value", source.path("error_count").asLong());
+                        alert.put("timestamp", source.path("timestamp").asText(Instant.now().toString()));
+                        alert.put("error_count", source.path("error_count").asLong());
+                        alert.put("threshold", source.path("threshold").asInt(errorThreshold));
+                        alert.put("day", source.path("day").asText());
+                        return KeyValue.pair(sensorKey, alert.toString());
+                    } catch (Exception e) {
+                        throw new IllegalStateException("Could not format maintenance alert", e);
+                    }
+                })
+                .to(unifiedAlertTopic, Produced.with(Serdes.String(), Serdes.String()));
 
         errorCountUpdates
                 .map((k, count) -> {
@@ -347,6 +398,17 @@ public class HeatPumpStreamsApp {
         }
     }
 
+    private static boolean isTemperatureReading(String json) {
+        try {
+            JsonNode reading = MAPPER.readTree(json);
+            return "temperature".equals(reading.path("event_type").asText("temperature"))
+                    && reading.has("value")
+                    && reading.get("value").isNumber();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static String extractSimulatedDay(String rawValue, long kafkaTimestamp) {
         if (rawValue != null) {
             try {
@@ -360,6 +422,178 @@ public class HeatPumpStreamsApp {
         }
         Instant fallback = kafkaTimestamp >= 0 ? Instant.ofEpochMilli(kafkaTimestamp) : Instant.now();
         return fallback.atZone(ZoneOffset.UTC).toLocalDate().toString();
+    }
+
+    private static String sensorKey(String key, String json) {
+        try {
+            JsonNode reading = MAPPER.readTree(json);
+            if (reading.hasNonNull("user") && reading.hasNonNull("room")) {
+                return reading.get("user").asText() + "/" + reading.get("room").asText();
+            }
+        } catch (Exception ignored) {
+        }
+        return key != null && key.contains("/") ? key : null;
+    }
+
+    private static ObjectNode alert(String type, String user, String room, String message, Double value) {
+        ObjectNode result = MAPPER.createObjectNode();
+        result.put("type", type);
+        result.put("user", user);
+        result.put("room", room);
+        result.put("message", message);
+        if (value != null) {
+            result.put("value", value);
+        }
+        result.put("timestamp", Instant.now().toString());
+        return result;
+    }
+
+    public static class DeadSensorAlertSupplier
+            implements TransformerSupplier<String, String, KeyValue<String, String>> {
+        private final String storeName;
+
+        public DeadSensorAlertSupplier(String storeName) {
+            this.storeName = storeName;
+        }
+
+        @Override
+        public Transformer<String, String, KeyValue<String, String>> get() {
+            return new Transformer<>() {
+                private ProcessorContext context;
+                private KeyValueStore<String, String> lastSeenStore;
+
+                @Override
+                public void init(ProcessorContext context) {
+                    this.context = context;
+                    this.lastSeenStore = context.getStateStore(storeName);
+                    context.schedule(Duration.ofSeconds(10), PunctuationType.WALL_CLOCK_TIME, now -> {
+                        java.util.List<String> staleSensors = new java.util.ArrayList<>();
+                        try (KeyValueIterator<String, String> sensors = lastSeenStore.all()) {
+                            while (sensors.hasNext()) {
+                                KeyValue<String, String> sensor = sensors.next();
+                                try {
+                                    JsonNode state = MAPPER.readTree(sensor.value);
+                                    if (!state.path("dead").asBoolean()
+                                            && now - state.path("last_seen").asLong() > 60_000L) {
+                                        staleSensors.add(sensor.key);
+                                    }
+                                } catch (Exception e) {
+                                    System.err.println("[DEAD_SENSOR_ERR] Invalid state for " + sensor.key + ": " + e.getMessage());
+                                }
+                            }
+                        }
+                        for (String staleSensor : staleSensors) {
+                            String saved = lastSeenStore.get(staleSensor);
+                            try {
+                                JsonNode state = MAPPER.readTree(saved);
+                                ((ObjectNode) state).put("dead", true);
+                                lastSeenStore.put(staleSensor, state.toString());
+                                String[] parts = staleSensor.split("/", 2);
+                                ObjectNode deadAlert = alert(
+                                        "DEAD_SENSOR",
+                                        parts[0],
+                                        parts.length > 1 ? parts[1] : "unknown",
+                                        "Sensor has not sent data for more than 60 seconds",
+                                        null
+                                );
+                                String json = deadAlert.toString();
+                                System.out.println("[ALERT] " + json);
+                                context.forward(staleSensor, json);
+                            } catch (Exception e) {
+                                System.err.println("[DEAD_SENSOR_ERR] Could not mark " + staleSensor + " dead: " + e.getMessage());
+                            }
+                        }
+                    });
+                }
+
+                @Override
+                public KeyValue<String, String> transform(String key, String value) {
+                    String sensor = sensorKey(key, value);
+                    if (sensor == null) {
+                        return null;
+                    }
+                    boolean wasDead = false;
+                    String existing = lastSeenStore.get(sensor);
+                    if (existing != null) {
+                        try {
+                            wasDead = MAPPER.readTree(existing).path("dead").asBoolean();
+                        } catch (Exception e) {
+                            System.err.println("[DEAD_SENSOR_ERR] Invalid state for " + sensor + ": " + e.getMessage());
+                        }
+                    }
+                    ObjectNode state = MAPPER.createObjectNode();
+                    state.put("last_seen", System.currentTimeMillis());
+                    state.put("dead", false);
+                    lastSeenStore.put(sensor, state.toString());
+                    if (wasDead) {
+                        System.out.println("[SENSOR_ALIVE] key=" + sensor);
+                    }
+                    return null;
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+        }
+    }
+
+    public static class RangeAlertProcessorSupplier
+            implements FixedKeyProcessorSupplier<String, String, String> {
+        private final String storeName;
+
+        public RangeAlertProcessorSupplier(String storeName) {
+            this.storeName = storeName;
+        }
+
+        @Override
+        public FixedKeyProcessor<String, String, String> get() {
+            return new FixedKeyProcessor<>() {
+                private FixedKeyProcessorContext<String, String> context;
+                private KeyValueStore<String, String> rangeStateStore;
+
+                @Override
+                public void init(FixedKeyProcessorContext<String, String> context) {
+                    this.context = context;
+                    this.rangeStateStore = context.getStateStore(storeName);
+                }
+
+                @Override
+                public void process(FixedKeyRecord<String, String> record) {
+                    try {
+                        JsonNode reading = MAPPER.readTree(record.value());
+                        if (!isTemperatureReading(record.value())) {
+                            return;
+                        }
+                        double temperature = reading.get("value").asDouble();
+                        boolean outsideRange = temperature < 12.0 || temperature > 30.0;
+                        String previousState = rangeStateStore.get(record.key());
+                        if (outsideRange && !"OUT".equals(previousState)) {
+                            rangeStateStore.put(record.key(), "OUT");
+                            String[] parts = record.key().split("/", 2);
+                            String user = reading.path("user").asText(parts[0]);
+                            String room = reading.path("room").asText(parts.length > 1 ? parts[1] : "unknown");
+                            ObjectNode rangeAlert = alert(
+                                    "OUT_OF_SAFE_RANGE",
+                                    user,
+                                    room,
+                                    "Temperature is below 12 or above 30 degrees",
+                                    temperature
+                            );
+                            String json = rangeAlert.toString();
+                            System.out.println("[ALERT] " + json);
+                            context.forward(record.withValue(json));
+                        } else if (!outsideRange && "OUT".equals(previousState)) {
+                            rangeStateStore.put(record.key(), "IN");
+                        } else if (previousState == null) {
+                            rangeStateStore.put(record.key(), "IN");
+                        }
+                    } catch (Exception e) {
+                        System.err.println("[RANGE_ALERT_ERR] " + e.getMessage());
+                    }
+                }
+            };
+        }
     }
 
     private static String extractSimulatedHour(JsonNode reading) {
