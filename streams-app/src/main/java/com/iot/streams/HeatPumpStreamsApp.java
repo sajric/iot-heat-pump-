@@ -66,9 +66,9 @@ public class HeatPumpStreamsApp {
         int numStreamThreads = Integer.parseInt(System.getenv().getOrDefault("NUM_STREAM_THREADS", "1"));
         String maxPollIntervalMs = System.getenv().getOrDefault("MAX_POLL_INTERVAL_MS", "");
 
-        double pumpPowerKw = Double.parseDouble(System.getenv().getOrDefault("HEATPUMP_POWER_KW", "2.5"));
+        double pumpPowerKw = Double.parseDouble(System.getenv().getOrDefault("HEATPUMP_POWER_KW", "2.0"));
         double pricePerKwh = Double.parseDouble(System.getenv().getOrDefault("ENERGY_PRICE_PER_KWH", "0.18"));
-        double reportIntervalHours = Double.parseDouble(System.getenv().getOrDefault("REPORT_INTERVAL_HOURS", "1.0"));
+        double reportIntervalHours = Double.parseDouble(System.getenv().getOrDefault("REPORT_INTERVAL_HOURS", "0.0166667"));
 
         InfluxWriter influxWriter = InfluxWriter.fromEnv();
 
@@ -250,7 +250,8 @@ public class HeatPumpStreamsApp {
                 )
         );
 
-        KStream<String, String> billStream = commandStream
+        KStream<String, String> billStream = cleanStream
+                .selectKey((key, json) -> extractUser(key, json))
                 .processValues(
                         new EnergyBillProcessorSupplier(billStoreName, pumpPowerKw, pricePerKwh, reportIntervalHours),
                         billStoreName
@@ -651,33 +652,67 @@ public class HeatPumpStreamsApp {
                 public void process(FixedKeyRecord<String, String> record) {
                     String userKey = record.key();
                     try {
-                        JsonNode cmd = MAPPER.readTree(record.value());
-                        String command = cmd.hasNonNull("command") ? cmd.get("command").asText() : "OFF";
-                        double kwhAdded = "ON".equalsIgnoreCase(command) ? (pumpPowerKw * reportIntervalHours) : 0.0;
-                        double costAdded = kwhAdded * pricePerKwh;
+                        JsonNode reading = MAPPER.readTree(record.value());
+                        String eventType = reading.path("event_type").asText("temperature");
+                        String room = reading.path("room").asText("unknown");
+                        String pumpStateKey = "pump|" + userKey + "/" + room;
+
+                        if ("heatpump_status".equals(eventType)) {
+                            int status = reading.path("status").asInt(0);
+                            billStore.put(pumpStateKey, status == 1 ? "ON" : "OFF");
+                            return;
+                        }
+                        if (!reading.has("value") || !reading.get("value").isNumber()) {
+                            return;
+                        }
+
+                        String pumpState = billStore.get(pumpStateKey);
+                        boolean pumpOn = "ON".equals(pumpState);
+                        LocalDateTime simulatedTime = parseSimulatedDateTime(reading);
+                        boolean hasSimulatedTime = simulatedTime != null;
+                        if (!hasSimulatedTime) {
+                            simulatedTime = LocalDateTime.now(ZoneOffset.UTC);
+                        }
+                        String day = simulatedTime.toLocalDate().toString();
+                        int hour = simulatedTime.getHour();
+                        String tariff = hour < 8 ? "night" : (hour >= 18 && hour < 22 ? "peak" : "day");
+                        double unitPrice = hasSimulatedTime
+                                ? (hour < 8 ? 0.10 : (hour >= 18 && hour < 22 ? 0.25 : 0.15))
+                                : pricePerKwh;
+                        double kwhAdded = pumpOn ? pumpPowerKw * reportIntervalHours : 0.0;
+                        double costAdded = kwhAdded * unitPrice;
 
                         double totalKwh = 0.0;
                         double totalCost = 0.0;
-                        String existing = billStore.get(userKey);
+                        int minutesOn = 0;
+                        String existing = billStore.get("bill|" + userKey);
                         if (existing != null && !existing.isBlank()) {
                             JsonNode prev = MAPPER.readTree(existing);
-                            totalKwh = prev.path("total_kwh").asDouble(0.0);
-                            totalCost = prev.path("total_cost").asDouble(0.0);
+                            if (day.equals(prev.path("day").asText())) {
+                                totalKwh = prev.path("total_kwh").asDouble(0.0);
+                                totalCost = prev.path("total_cost").asDouble(0.0);
+                                minutesOn = prev.path("minutes_on").asInt(0);
+                            }
                         }
-
+                        if (pumpOn) {
+                            minutesOn++;
+                        }
                         totalKwh += kwhAdded;
                         totalCost += costAdded;
 
                         ObjectNode bill = MAPPER.createObjectNode();
                         bill.put("user", userKey);
-                        bill.put("last_command", command);
-                        bill.put("kwh_added", Math.round(kwhAdded * 1000.0) / 1000.0);
-                        bill.put("total_kwh", Math.round(totalKwh * 1000.0) / 1000.0);
-                        bill.put("price_per_kwh", pricePerKwh);
-                        bill.put("total_cost", Math.round(totalCost * 100.0) / 100.0);
+                        bill.put("last_command", pumpOn ? "ON" : "OFF");
+                        bill.put("kwh_added", kwhAdded);
+                        bill.put("total_kwh", totalKwh);
+                        bill.put("price_per_kwh", unitPrice);
+                        bill.put("total_cost", totalCost);
+                        bill.put("day", day);
+                        bill.put("minutes_on", minutesOn);
+                        bill.put("tariff", tariff);
                         bill.put("timestamp", Instant.now().toString());
 
-                        billStore.put(userKey, bill.toString());
+                        billStore.put("bill|" + userKey, bill.toString());
                         String out = bill.toString();
                         System.out.println("[BILL] key=" + userKey + " " + out);
                         context.forward(record.withValue(out));
@@ -686,6 +721,22 @@ public class HeatPumpStreamsApp {
                     }
                 }
             };
+        }
+    }
+
+    private static LocalDateTime parseSimulatedDateTime(JsonNode reading) {
+        if (!reading.hasNonNull("timestamp")) {
+            return null;
+        }
+        String timestamp = reading.get("timestamp").asText();
+        try {
+            return LocalDateTime.parse(timestamp);
+        } catch (DateTimeParseException localParseError) {
+            try {
+                return OffsetDateTime.parse(timestamp).toLocalDateTime();
+            } catch (DateTimeParseException offsetParseError) {
+                return null;
+            }
         }
     }
 
