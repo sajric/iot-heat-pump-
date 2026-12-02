@@ -1,0 +1,652 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: heatpump
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mosquitto-config
+  namespace: heatpump
+data:
+  mosquitto.conf: |
+    listener 1883 0.0.0.0
+    allow_anonymous true
+    persistence false
+    sys_interval 10
+    log_dest stdout
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: influxdb-token
+  namespace: heatpump
+type: Opaque
+stringData:
+  token: my-super-secret-iot-token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mosquitto
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mosquitto
+  template:
+    metadata:
+      labels:
+        app: mosquitto
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: mosquitto
+          image: eclipse-mosquitto:1.6.12
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mqtt
+              containerPort: 1883
+          readinessProbe:
+            tcpSocket:
+              port: 1883
+            periodSeconds: 5
+          volumeMounts:
+            - name: mosquitto-config
+              mountPath: /mosquitto/config/mosquitto.conf
+              subPath: mosquitto.conf
+              readOnly: true
+      volumes:
+        - name: mosquitto-config
+          configMap:
+            name: mosquitto-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mosquitto
+  namespace: heatpump
+spec:
+  selector:
+    app: mosquitto
+  ports:
+    - name: mqtt
+      port: 1883
+      targetPort: 1883
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: kafka
+          image: apache/kafka:3.8.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: kafka
+              containerPort: 9092
+            - name: controller
+              containerPort: 9093
+          env:
+            - name: KAFKA_NODE_ID
+              value: "1"
+            - name: KAFKA_PROCESS_ROLES
+              value: broker,controller
+            - name: KAFKA_LISTENERS
+              value: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+            - name: KAFKA_ADVERTISED_LISTENERS
+              value: PLAINTEXT://kafka:9092
+            - name: KAFKA_CONTROLLER_LISTENER_NAMES
+              value: CONTROLLER
+            - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+              value: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: 1@kafka:9093
+            - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+              value: "1"
+            - name: KAFKA_AUTO_CREATE_TOPICS_ENABLE
+              value: "false"
+            - name: KAFKA_LOG_DIRS
+              value: /var/lib/kafka/data
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: kafka-data
+              mountPath: /var/lib/kafka/data
+      volumes:
+        - name: kafka-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: heatpump
+spec:
+  selector:
+    app: kafka
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+    - name: controller
+      port: 9093
+      targetPort: 9093
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: influxdb
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: influxdb
+  template:
+    metadata:
+      labels:
+        app: influxdb
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: influxdb
+          image: influxdb:2.7
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8086
+          env:
+            - name: DOCKER_INFLUXDB_INIT_MODE
+              value: setup
+            - name: DOCKER_INFLUXDB_INIT_USERNAME
+              value: admin
+            - name: DOCKER_INFLUXDB_INIT_PASSWORD
+              value: adminpassword123
+            - name: DOCKER_INFLUXDB_INIT_ORG
+              value: iot-org
+            - name: DOCKER_INFLUXDB_INIT_BUCKET
+              value: iot-bucket
+            - name: DOCKER_INFLUXDB_INIT_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: influxdb-token
+                  key: token
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8086
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: influxdb-data
+              mountPath: /var/lib/influxdb2
+      volumes:
+        - name: influxdb-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: influxdb
+  namespace: heatpump
+spec:
+  selector:
+    app: influxdb
+  ports:
+    - name: http
+      port: 8086
+      targetPort: 8086
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-init
+  namespace: heatpump
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        app: kafka-init
+    spec:
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-for-kafka
+          image: apache/kafka:3.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1; do
+                echo "Waiting for Kafka"
+                sleep 5
+              done
+      containers:
+        - name: create-topics
+          image: apache/kafka:3.8.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TOPIC_PARTITIONS
+              value: "3"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              partitions="${TOPIC_PARTITIONS:-3}"
+              for topic in raw-readings clean-readings sensor-alerts user-settings heatpump-commands home-statistics energy-bill alerts sensor-health leaderboard; do
+                if [ "$topic" = "user-settings" ]; then
+                  /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$topic" --partitions "$partitions" --replication-factor 1 --config cleanup.policy=compact
+                else
+                  /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$topic" --partitions "$partitions" --replication-factor 1
+                fi
+              done
+              /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:9092 --entity-type topics --entity-name user-settings --alter --add-config cleanup.policy=compact
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: streams-app
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: streams-app
+  template:
+    metadata:
+      labels:
+        app: streams-app
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-kafka-topics
+          image: apache/kafka:3.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for topic in raw-readings clean-readings sensor-alerts user-settings heatpump-commands home-statistics energy-bill alerts sensor-health leaderboard; do
+                until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic "$topic" >/dev/null 2>&1; do
+                  echo "Waiting for topic $topic"
+                  sleep 5
+                done
+              done
+      containers:
+        - name: streams-app
+          image: heatpump/streams-app:1.0
+          imagePullPolicy: Never
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: kafka:9092
+            - name: KAFKA_APPLICATION_ID
+              value: heatpump-streams-app-v2
+            - name: KAFKA_RAW_TOPIC
+              value: raw-readings
+            - name: KAFKA_CLEAN_TOPIC
+              value: clean-readings
+            - name: KAFKA_ALERT_TOPIC
+              value: sensor-alerts
+            - name: KAFKA_UNIFIED_ALERT_TOPIC
+              value: alerts
+            - name: KAFKA_SENSOR_HEALTH_TOPIC
+              value: sensor-health
+            - name: KAFKA_USER_SETTINGS_TOPIC
+              value: user-settings
+            - name: KAFKA_COMMANDS_TOPIC
+              value: heatpump-commands
+            - name: KAFKA_STATS_TOPIC
+              value: home-statistics
+            - name: KAFKA_BILL_TOPIC
+              value: energy-bill
+            - name: KAFKA_LEADERBOARD_TOPIC
+              value: leaderboard
+            - name: ERROR_THRESHOLD
+              value: "3"
+            - name: ACTUATE_SLEEP_MS
+              value: "0"
+            - name: NUM_STREAM_THREADS
+              value: "1"
+            - name: MAX_POLL_INTERVAL_MS
+              value: ""
+            - name: LEADERBOARD_INTERVAL_SECONDS
+              value: "1440"
+            - name: HEATPUMP_POWER_KW
+              value: "2.0"
+            - name: ENERGY_PRICE_PER_KWH
+              value: "0.18"
+            - name: REPORT_INTERVAL_HOURS
+              value: "0.0166667"
+            - name: INFLUXDB_URL
+              value: http://influxdb:8086
+            - name: INFLUXDB_ORG
+              value: iot-org
+            - name: INFLUXDB_BUCKET
+              value: iot-bucket
+            - name: INFLUXDB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: influxdb-token
+                  key: token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-kafka-topics
+          image: apache/kafka:3.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for topic in raw-readings clean-readings sensor-alerts user-settings heatpump-commands home-statistics energy-bill alerts sensor-health leaderboard; do
+                until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic "$topic" >/dev/null 2>&1; do
+                  echo "Waiting for topic $topic"
+                  sleep 5
+                done
+              done
+      containers:
+        - name: gateway
+          image: heatpump/gateway:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: USER_ID
+              value: user1
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: kafka:9092
+            - name: KAFKA_RAW_TOPIC
+              value: raw-readings
+            - name: INFLUXDB_URL
+              value: http://influxdb:8086
+            - name: INFLUXDB_ORG
+              value: iot-org
+            - name: INFLUXDB_BUCKET
+              value: iot-bucket
+            - name: INFLUXDB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: influxdb-token
+                  key: token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: commander
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: commander
+  template:
+    metadata:
+      labels:
+        app: commander
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-kafka-topics
+          image: apache/kafka:3.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for topic in heatpump-commands alerts user-settings; do
+                until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic "$topic" >/dev/null 2>&1; do
+                  echo "Waiting for topic $topic"
+                  sleep 5
+                done
+              done
+      containers:
+        - name: commander
+          image: heatpump/commander:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: kafka:9092
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storage
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: storage
+  template:
+    metadata:
+      labels:
+        app: storage
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-kafka-topics
+          image: apache/kafka:3.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for topic in home-statistics energy-bill sensor-alerts alerts sensor-health heatpump-commands leaderboard; do
+                until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic "$topic" >/dev/null 2>&1; do
+                  echo "Waiting for topic $topic"
+                  sleep 5
+                done
+              done
+      containers:
+        - name: storage
+          image: heatpump/storage:1.0
+          imagePullPolicy: Never
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: kafka:9092
+            - name: INFLUXDB_URL
+              value: http://influxdb:8086
+            - name: INFLUXDB_ORG
+              value: iot-org
+            - name: INFLUXDB_BUCKET
+              value: iot-bucket
+            - name: INFLUXDB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: influxdb-token
+                  key: token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: room1
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: room1
+  template:
+    metadata:
+      labels:
+        app: room1
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: SENSOR_ROOM
+              value: room1
+            - name: SENSOR_TOPIC_DATA
+              value: room1/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room1/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: room2
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: room2
+  template:
+    metadata:
+      labels:
+        app: room2
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: SENSOR_ROOM
+              value: room2
+            - name: SENSOR_TOPIC_DATA
+              value: room2/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room2/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: room3
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: room3
+  template:
+    metadata:
+      labels:
+        app: room3
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: SENSOR_ROOM
+              value: room3
+            - name: SENSOR_TOPIC_DATA
+              value: room3/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room3/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: living-room
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: living-room
+  template:
+    metadata:
+      labels:
+        app: living-room
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: SENSOR_ROOM
+              value: living_room
+            - name: SENSOR_TOPIC_DATA
+              value: living_room/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: living_room/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: office
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: office
+  template:
+    metadata:
+      labels:
+        app: office
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: SENSOR_ROOM
+              value: office
+            - name: SENSOR_TOPIC_DATA
+              value: office/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: office/heatpump
