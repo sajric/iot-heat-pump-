@@ -55,6 +55,7 @@ public class HeatPumpStreamsApp {
         String statsTopic = System.getenv().getOrDefault("KAFKA_STATS_TOPIC", "home-statistics");
         String billTopic = System.getenv().getOrDefault("KAFKA_BILL_TOPIC", "energy-bill");
         int errorThreshold = Integer.parseInt(System.getenv().getOrDefault("ERROR_THRESHOLD", "3"));
+        long actuateSleepMs = Long.parseLong(System.getenv().getOrDefault("ACTUATE_SLEEP_MS", "0"));
 
         double pumpPowerKw = Double.parseDouble(System.getenv().getOrDefault("HEATPUMP_POWER_KW", "2.5"));
         double pricePerKwh = Double.parseDouble(System.getenv().getOrDefault("ENERGY_PRICE_PER_KWH", "0.18"));
@@ -199,7 +200,7 @@ public class HeatPumpStreamsApp {
                         userSettingsTable,
                         HeatPumpStreamsApp::buildJoinedPayload
                 )
-                .processValues(new ActuateProcessorSupplier(pumpStateStoreName), pumpStateStoreName)
+                .processValues(new ActuateProcessorSupplier(pumpStateStoreName, actuateSleepMs), pumpStateStoreName)
                 .filter((k, cmdJson) -> cmdJson != null);
 
         commandStream.to(commandsTopic, Produced.with(Serdes.String(), Serdes.String()));
@@ -302,16 +303,17 @@ public class HeatPumpStreamsApp {
         }
         ObjectNode defaultSettings = MAPPER.createObjectNode();
         defaultSettings.put("mode", "comfort");
-        defaultSettings.put("target_temp", 21.0);
         wrapper.set("settings", defaultSettings);
         return wrapper.toString();
     }
 
     public static class ActuateProcessorSupplier implements FixedKeyProcessorSupplier<String, String, String> {
         private final String storeName;
+        private final long sleepMs;
 
-        public ActuateProcessorSupplier(String storeName) {
+        public ActuateProcessorSupplier(String storeName, long sleepMs) {
             this.storeName = storeName;
+            this.sleepMs = sleepMs;
         }
 
         @Override
@@ -328,6 +330,15 @@ public class HeatPumpStreamsApp {
 
                 @Override
                 public void process(FixedKeyRecord<String, String> record) {
+                    if (sleepMs > 0) {
+                        try {
+                            Thread.sleep(sleepMs);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            System.out.println("[ACTUATE_ERR] Interrupted during configured sleep");
+                            return;
+                        }
+                    }
                     String userKey = record.key();
                     String joinedJson = record.value();
                     try {
@@ -347,21 +358,36 @@ public class HeatPumpStreamsApp {
                                 ? settings.get("mode").asText().toLowerCase()
                                 : "comfort";
 
-                        double targetTemp;
-                        if (settings != null && settings.has("target_temp") && settings.get("target_temp").isNumber()) {
-                            targetTemp = settings.get("target_temp").asDouble();
+                        double minTemp;
+                        double maxTemp;
+                        if (settings != null && settings.has("min") && settings.get("min").isNumber()
+                                && settings.has("max") && settings.get("max").isNumber()) {
+                            minTemp = settings.get("min").asDouble();
+                            maxTemp = settings.get("max").asDouble();
+                        } else if (settings != null && settings.has("target_temp")
+                                && settings.get("target_temp").isNumber()) {
+                            minTemp = settings.get("target_temp").asDouble();
+                            maxTemp = minTemp + 1.0;
                         } else {
-                            targetTemp = switch (mode) {
-                                case "eco" -> 18.0;
-                                case "away" -> 12.0;
-                                default -> 21.0;
+                            double[] range = switch (mode) {
+                                case "eco" -> new double[]{17.0, 20.0};
+                                case "away" -> new double[]{12.0, 14.0};
+                                default -> new double[]{20.0, 25.0};
                             };
+                            minTemp = range[0];
+                            maxTemp = range[1];
                         }
 
-                        boolean shouldTurnOn = (temp < ANTIFREEZE_TEMP) || (temp < targetTemp);
-                        String desiredState = shouldTurnOn ? "ON" : "OFF";
                         String roomStateKey = user + "/" + room;
                         String prevState = stateStore.get(roomStateKey);
+                        String desiredState;
+                        if (temp < ANTIFREEZE_TEMP || temp < minTemp) {
+                            desiredState = "ON";
+                        } else if (temp > maxTemp) {
+                            desiredState = "OFF";
+                        } else {
+                            desiredState = prevState == null ? "OFF" : prevState;
+                        }
 
                         if (desiredState.equals(prevState)) {
                             return;
@@ -373,10 +399,12 @@ public class HeatPumpStreamsApp {
                         cmd.put("user", user);
                         cmd.put("room", room);
                         cmd.put("command", desiredState);
-                        cmd.put("status", shouldTurnOn ? 1 : 0);
+                        cmd.put("status", "ON".equals(desiredState) ? 1 : 0);
                         cmd.put("mode", mode);
                         cmd.put("temperature", temp);
-                        cmd.put("target_temp", targetTemp);
+                        cmd.put("target_temp", minTemp);
+                        cmd.put("min", minTemp);
+                        cmd.put("max", maxTemp);
                         cmd.put("reason", temp < ANTIFREEZE_TEMP ? "antifreeze_protection" : "mode_target_control");
                         cmd.put("timestamp", Instant.now().toString());
 

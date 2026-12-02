@@ -39,6 +39,7 @@
       KAFKA_CLEAN_TOPIC: clean-readings
       KAFKA_ALERT_TOPIC: sensor-alerts
       ERROR_THRESHOLD: "3"
+      ACTUATE_SLEEP_MS: "0"
       INFLUXDB_URL: http://influxdb:8086
       INFLUXDB_ORG: iot-org
       INFLUXDB_BUCKET: iot-bucket
