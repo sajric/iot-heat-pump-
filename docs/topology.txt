@@ -1,0 +1,184 @@
+Topology output copied from `docker compose logs streams-app`.
+
+=== TOPOLOGY DESCRIBE ===
+Topologies:
+   Sub-topology: 0
+    Source: KSTREAM-SOURCE-0000000000 (topics: [raw-readings])
+      --> KSTREAM-TRANSFORM-0000000004, KSTREAM-TRANSFORM-0000000001
+    Processor: KSTREAM-TRANSFORM-0000000004 (stores: [])
+      --> KSTREAM-FILTER-0000000012, KSTREAM-FILTER-0000000005
+      <-- KSTREAM-SOURCE-0000000000
+    Processor: KSTREAM-FILTER-0000000005 (stores: [])
+      --> KSTREAM-MAP-0000000006
+      <-- KSTREAM-TRANSFORM-0000000004
+    Processor: KSTREAM-MAP-0000000006 (stores: [])
+      --> KSTREAM-FILTER-0000000008, KSTREAM-FILTER-0000000028, KSTREAM-KEY-SELECT-0000000041, KSTREAM-SINK-0000000007
+      <-- KSTREAM-FILTER-0000000005
+    Processor: KSTREAM-FILTER-0000000008 (stores: [])
+      --> KSTREAM-PROCESSVALUES-0000000009
+      <-- KSTREAM-MAP-0000000006
+    Processor: KSTREAM-FILTER-0000000012 (stores: [])
+      --> KSTREAM-KEY-SELECT-0000000013
+      <-- KSTREAM-TRANSFORM-0000000004
+    Processor: KSTREAM-FILTER-0000000028 (stores: [])
+      --> KSTREAM-KEY-SELECT-0000000029
+      <-- KSTREAM-MAP-0000000006
+    Processor: KSTREAM-KEY-SELECT-0000000013 (stores: [])
+      --> sensor-error-counts-store-repartition-filter
+      <-- KSTREAM-FILTER-0000000012
+    Processor: KSTREAM-KEY-SELECT-0000000029 (stores: [])
+      --> KSTREAM-FILTER-0000000032
+      <-- KSTREAM-FILTER-0000000028
+    Processor: KSTREAM-KEY-SELECT-0000000041 (stores: [])
+      --> KSTREAM-FILTER-0000000044
+      <-- KSTREAM-MAP-0000000006
+    Processor: KSTREAM-PROCESSVALUES-0000000009 (stores: [range-state-store])
+      --> KSTREAM-FILTER-0000000010
+      <-- KSTREAM-FILTER-0000000008
+    Processor: KSTREAM-TRANSFORM-0000000001 (stores: [sensor-last-seen-store])
+      --> KSTREAM-FILTER-0000000002
+      <-- KSTREAM-SOURCE-0000000000
+    Processor: KSTREAM-FILTER-0000000002 (stores: [])
+      --> KSTREAM-SINK-0000000003
+      <-- KSTREAM-TRANSFORM-0000000001
+    Processor: KSTREAM-FILTER-0000000010 (stores: [])
+      --> KSTREAM-SINK-0000000011
+      <-- KSTREAM-PROCESSVALUES-0000000009
+    Processor: KSTREAM-FILTER-0000000032 (stores: [])
+      --> KSTREAM-SINK-0000000031
+      <-- KSTREAM-KEY-SELECT-0000000029
+    Processor: KSTREAM-FILTER-0000000044 (stores: [])
+      --> KSTREAM-SINK-0000000043
+      <-- KSTREAM-KEY-SELECT-0000000041
+    Processor: sensor-error-counts-store-repartition-filter (stores: [])
+      --> sensor-error-counts-store-repartition-sink
+      <-- KSTREAM-KEY-SELECT-0000000013
+    Sink: KSTREAM-SINK-0000000003 (topic: alerts)
+      <-- KSTREAM-FILTER-0000000002
+    Sink: KSTREAM-SINK-0000000007 (topic: clean-readings)
+      <-- KSTREAM-MAP-0000000006
+    Sink: KSTREAM-SINK-0000000011 (topic: alerts)
+      <-- KSTREAM-FILTER-0000000010
+    Sink: KSTREAM-SINK-0000000031 (topic: KSTREAM-REPARTITION-0000000030-repartition)
+      <-- KSTREAM-FILTER-0000000032
+    Sink: KSTREAM-SINK-0000000043 (topic: KSTREAM-REPARTITION-0000000042-repartition)
+      <-- KSTREAM-FILTER-0000000044
+    Sink: sensor-error-counts-store-repartition-sink (topic: sensor-error-counts-store-repartition)
+      <-- sensor-error-counts-store-repartition-filter
+
+  Sub-topology: 1
+    Source: sensor-error-counts-store-repartition-source (topics: [sensor-error-counts-store-repartition])
+      --> KSTREAM-AGGREGATE-0000000014
+    Processor: KSTREAM-AGGREGATE-0000000014 (stores: [sensor-error-counts-store])
+      --> KTABLE-TOSTREAM-0000000018
+      <-- sensor-error-counts-store-repartition-source
+    Processor: KTABLE-TOSTREAM-0000000018 (stores: [])
+      --> KSTREAM-FILTER-0000000019, KSTREAM-MAP-0000000024
+      <-- KSTREAM-AGGREGATE-0000000014
+    Processor: KSTREAM-FILTER-0000000019 (stores: [])
+      --> KSTREAM-MAP-0000000020
+      <-- KTABLE-TOSTREAM-0000000018
+    Processor: KSTREAM-MAP-0000000020 (stores: [])
+      --> KSTREAM-MAP-0000000022, KSTREAM-SINK-0000000021
+      <-- KSTREAM-FILTER-0000000019
+    Processor: KSTREAM-MAP-0000000022 (stores: [])
+      --> KSTREAM-SINK-0000000023
+      <-- KSTREAM-MAP-0000000020
+    Processor: KSTREAM-MAP-0000000024 (stores: [])
+      --> KSTREAM-SINK-0000000025
+      <-- KTABLE-TOSTREAM-0000000018
+    Sink: KSTREAM-SINK-0000000021 (topic: sensor-alerts)
+      <-- KSTREAM-MAP-0000000020
+    Sink: KSTREAM-SINK-0000000023 (topic: alerts)
+      <-- KSTREAM-MAP-0000000022
+    Sink: KSTREAM-SINK-0000000025 (topic: sensor-health)
+      <-- KSTREAM-MAP-0000000024
+
+  Sub-topology: 2
+    Source: KSTREAM-SOURCE-0000000033 (topics: [KSTREAM-REPARTITION-0000000030-repartition])
+      --> KSTREAM-PROCESSVALUES-0000000038, KSTREAM-LEFTJOIN-0000000034
+    Processor: KSTREAM-LEFTJOIN-0000000034 (stores: [user-settings-store])
+      --> KSTREAM-PROCESSVALUES-0000000035, KSTREAM-PROCESSVALUES-0000000049
+      <-- KSTREAM-SOURCE-0000000033
+    Source: KSTREAM-SOURCE-0000000045 (topics: [KSTREAM-REPARTITION-0000000042-repartition])
+      --> KSTREAM-PROCESSVALUES-0000000046
+    Processor: KSTREAM-PROCESSVALUES-0000000046 (stores: [energy-bill-store])
+      --> KSTREAM-FILTER-0000000047
+      <-- KSTREAM-SOURCE-0000000045
+    Processor: KSTREAM-FILTER-0000000047 (stores: [])
+      --> KSTREAM-MAPVALUES-0000000051, KSTREAM-SINK-0000000048
+      <-- KSTREAM-PROCESSVALUES-0000000046
+    Processor: KSTREAM-PROCESSVALUES-0000000049 (stores: [comfort-counts-store])
+      --> KSTREAM-FILTER-0000000050
+      <-- KSTREAM-LEFTJOIN-0000000034
+    Processor: KSTREAM-FILTER-0000000050 (stores: [])
+      --> KSTREAM-MAPVALUES-0000000052
+      <-- KSTREAM-PROCESSVALUES-0000000049
+    Processor: KSTREAM-MAPVALUES-0000000051 (stores: [])
+      --> KSTREAM-MERGE-0000000053
+      <-- KSTREAM-FILTER-0000000047
+    Processor: KSTREAM-MAPVALUES-0000000052 (stores: [])
+      --> KSTREAM-MERGE-0000000053
+      <-- KSTREAM-FILTER-0000000050
+    Processor: KSTREAM-MERGE-0000000053 (stores: [])
+      --> KSTREAM-KEY-SELECT-0000000054
+      <-- KSTREAM-MAPVALUES-0000000051, KSTREAM-MAPVALUES-0000000052
+    Processor: KSTREAM-KEY-SELECT-0000000054 (stores: [])
+      --> KSTREAM-FILTER-0000000057
+      <-- KSTREAM-MERGE-0000000053
+    Processor: KSTREAM-PROCESSVALUES-0000000035 (stores: [heatpump-last-state-store])
+      --> KSTREAM-FILTER-0000000036
+      <-- KSTREAM-LEFTJOIN-0000000034
+    Processor: KSTREAM-PROCESSVALUES-0000000038 (stores: [home-stats-store])
+      --> KSTREAM-FILTER-0000000039
+      <-- KSTREAM-SOURCE-0000000033
+    Processor: KSTREAM-FILTER-0000000036 (stores: [])
+      --> KSTREAM-SINK-0000000037
+      <-- KSTREAM-PROCESSVALUES-0000000035
+    Processor: KSTREAM-FILTER-0000000039 (stores: [])
+      --> KSTREAM-SINK-0000000040
+      <-- KSTREAM-PROCESSVALUES-0000000038
+    Processor: KSTREAM-FILTER-0000000057 (stores: [])
+      --> KSTREAM-SINK-0000000056
+      <-- KSTREAM-KEY-SELECT-0000000054
+    Source: KSTREAM-SOURCE-0000000026 (topics: [user-settings])
+      --> KTABLE-SOURCE-0000000027
+    Sink: KSTREAM-SINK-0000000037 (topic: heatpump-commands)
+      <-- KSTREAM-FILTER-0000000036
+    Sink: KSTREAM-SINK-0000000040 (topic: home-statistics)
+      <-- KSTREAM-FILTER-0000000039
+    Sink: KSTREAM-SINK-0000000048 (topic: energy-bill)
+      <-- KSTREAM-FILTER-0000000047
+    Sink: KSTREAM-SINK-0000000056 (topic: KSTREAM-REPARTITION-0000000055-repartition)
+      <-- KSTREAM-FILTER-0000000057
+    Processor: KTABLE-SOURCE-0000000027 (stores: [user-settings-store])
+      --> none
+      <-- KSTREAM-SOURCE-0000000026
+
+  Sub-topology: 3
+    Source: KSTREAM-SOURCE-0000000058 (topics: [KSTREAM-REPARTITION-0000000055-repartition])
+      --> KSTREAM-TRANSFORM-0000000059
+    Processor: KSTREAM-TRANSFORM-0000000059 (stores: [leaderboard-store])
+      --> KSTREAM-SINK-0000000060
+      <-- KSTREAM-SOURCE-0000000058
+    Sink: KSTREAM-SINK-0000000060 (topic: leaderboard)
+      <-- KSTREAM-TRANSFORM-0000000059
+
+
+==========================
+
+Topology notes:
+- The output contains four sub-topologies (0 through 3).
+- Repartition topics observed: `KSTREAM-REPARTITION-0000000030-repartition`,
+  `KSTREAM-REPARTITION-0000000042-repartition`,
+  `KSTREAM-REPARTITION-0000000055-repartition`, and
+  `sensor-error-counts-store-repartition`.
+- Changelog topics observed in Kafka: `heatpump-streams-app-v2-comfort-counts-store-changelog`,
+  `heatpump-streams-app-v2-energy-bill-store-changelog`,
+  `heatpump-streams-app-v2-heatpump-last-state-store-changelog`,
+  `heatpump-streams-app-v2-home-stats-store-changelog`,
+  `heatpump-streams-app-v2-leaderboard-store-changelog`,
+  `heatpump-streams-app-v2-range-state-store-changelog`,
+  `heatpump-streams-app-v2-sensor-error-counts-store-changelog`,
+  `heatpump-streams-app-v2-sensor-last-seen-store-changelog`, and
+  `heatpump-streams-app-v2-user-settings-store-changelog`.

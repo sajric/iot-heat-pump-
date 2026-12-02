@@ -1,396 +1,342 @@
 # IoT Heat Pump Monitoring and Control
 
-Distributed systems / IoT project. Simulated room temperature sensors publish
-readings over MQTT, a gateway forwards them to Kafka, and a single Kafka Streams
-application cleans the data, counts sensor faults, decides when each heat pump
-should be on or off, and computes per-user statistics and an energy estimate.
-Raw and clean readings are stored in InfluxDB.
+This university project connects five simulated temperature sensors to an MQTT
+broker, Kafka, one Java 21 Kafka Streams application and InfluxDB. Python
+services provide the MQTT-to-Kafka gateway, the Kafka-to-MQTT commander and
+Kafka-to-InfluxDB storage. The original sensor files in `sensor_temperature/`
+are kept unchanged.
 
-Simulated time runs at 1:60. One real second is one simulated minute, and each
-sensor publishes one reading per real second.
+Simulated time runs at 1:60: one real second is one simulated minute, and each
+sensor publishes one reading per real second. A simulated day is 24 real
+minutes.
 
-## 1. Architecture and data flow
+## Architecture
 
-```
- living_room  office  room1  room2  room3        (sensor containers, unmodified
-      |         |       |      |      |           protocol: <room>/temperature,
-      +---------+-------+------+------+           <room>/heatpump)
-                        |
-                  MQTT  v
-                +-------------+
-                |  mosquitto  |  :1883
-                +-------------+
-                        |  subscribe +/temperature, +/heatpump
-                        |  commander subscribes +/settings
-                        v
-                +-------------+      raw_readings (InfluxDB, P1)
-                |   gateway   | ------------------------------------+
-                | (ingestor.py)|                                    |
-                +-------------+                                     |
-                        | key = <user>/<room>                       |
-                        v                                           |
-                 [ raw-readings ]                                   |
-                        |                                           |
-                        v                                           |
-   +------------------ streams-app (one topology) ------------+    |
-   |  validate / clean ---> [ clean-readings ] ---> InfluxDB  |-+  |
-   |        |                  (clean_readings measurement)    | |  |
-   |        +-- invalid --> count per key --> [ sensor-alerts ]| |  |
-   |                                                           | |  |
-   |  [ user-settings ] (KTable) --+                           | |  |
-   |  clean temperatures, re-keyed by user                     | |  |
-   |        +-- left join --> actuate --> [ heatpump-commands ]| |  |
-   |        |                                   |              | |  |
-   |        |                                   +--> energy bill --> [ energy-bill ]
-   |        +-- per-user running stats --------------> [ home-statistics ]
-   +-----------------------------------------------------------+ |  |
-                                                                 v  v
-                                                              InfluxDB (influxdb)
-
- [kafka-init] -- creates topics before streams-app
- [heatpump-commands] --+
- [sensor-alerts] -------+--> [commander] --> MQTT rooms (heatpump / alerts)
- MQTT +/settings ---------------------> [commander] --> [user-settings]
+```text
+room1 room2 room3 living_room office
+  |     |     |       |        |
+  +-----+-----+-------+--------+----> Mosquitto (MQTT)
+                                         |             ^
+                              temperatures/status     | heatpump commands,
+                                         v             | alerts
+                                      gateway       commander
+                                         |             ^
+                                         v             | settings
+                                    raw-readings       | +/settings
+                                         |             |
+                  +----------------------+-------------+
+                  |       Kafka Streams application   |
+                  |                                    |
+                  | validate/clean -> clean-readings   |
+                  | errors -> sensor-alerts            |
+                  | health -> sensor-health            |
+                  | dead/range/maintenance -> alerts   |
+                  | settings + readings -> commands    |
+                  | hourly stats -> home-statistics     |
+                  | pump status -> energy-bill          |
+                  | cost + comfort -> leaderboard       |
+                  +----------------------+-------------+
+                                         |
+                 kafka-init creates topics before producers
+                                         |
+                   storage consumes output topics
+                                         v
+                                      InfluxDB
 ```
 
-The services run in one Docker Compose project on the network `internal_net`.
-There is one `mosquitto` broker, used as the home broker; there is no separate
-cloud broker.
+Docker Compose services use the `internal_net` network. There is one Mosquitto
+broker and one Kafka broker. All P2-P8 stream processing is in the single
+Kafka Streams application with application ID `heatpump-streams-app-v2`.
 
-### Topics
+### Kafka topics
 
-| Topic | Key | Producer | Consumer | Purpose |
+| Topic | Key | Producer | Consumer(s) | Purpose |
 |---|---|---|---|---|
-| `raw-readings` | `<user>/<room>` e.g. `user1/room1` | `gateway` | `streams-app` | Normalised readings and heat-pump status events from MQTT |
-| `clean-readings` | `<user>/<room>` | `streams-app` | `streams-app` (internally), console | Readings that passed validation |
-| `sensor-alerts` | `<user>/<room>` | `streams-app` | `commander`, console | `SENSOR_ERROR_THRESHOLD_EXCEEDED` alerts |
-| `user-settings` | `<user>` e.g. `user1` | `commander` (MQTT settings) | `streams-app` (KTable) | Compacted comfort mode and target temperature per user |
-| `heatpump-commands` | `<user>` | `streams-app` | `commander`, `streams-app` (bill), console | ON/OFF commands, sent only on a state change |
-| `home-statistics` | `<user>` | `streams-app` | console | Running count, mean, min, max per user |
-| `energy-bill` | `<user>` | `streams-app` | console | Cumulative kWh and cost per user |
+| `raw-readings` | `<user>/<room>` | `gateway` | `streams-app` | Normalized temperature and heat-pump status events |
+| `clean-readings` | `<user>/<room>` | `streams-app` | Console and external consumers | Validated readings and status events |
+| `sensor-alerts` | `<user>/<room>` | `streams-app` | `storage`, console | P2 sensor error threshold alerts |
+| `user-settings` | `<user>` | `commander` | `streams-app` KTable | Latest compacted settings per home |
+| `heatpump-commands` | `<user>` | `streams-app` | `commander`, `storage`, console | ON/OFF commands on state changes |
+| `home-statistics` | `<user>` | `streams-app` | `storage`, console | Per-user simulated-hour statistics |
+| `energy-bill` | `<user>` | `streams-app` | `storage`, console | Per-user simulated-day energy bill |
+| `alerts` | `<user>/<room>` | `streams-app` | `commander`, `storage`, console | Dead sensor, unsafe range and maintenance alerts |
+| `sensor-health` | `<user>/<room>` | `streams-app` | `storage`, console | Per-count sensor health report |
+| `leaderboard` | `all` | `streams-app` | `storage`, console | Daily cost and comfort rankings |
 
-Key choice: raw and clean readings are keyed by `<user>/<room>` so all readings
-of one sensor land in the same partition and stay ordered, and so fault counts
-and heat-pump state are kept per room. Settings, statistics and bills are keyed
-by `<user>` because they are per home. Before the join the clean readings are
-re-keyed from `<user>/<room>` to `<user>` (`selectKey`), which makes Kafka
-Streams create a repartition topic, so the stream and the `user-settings`
-KTable are co-partitioned.
+`kafka-init` creates all ten project topics with three partitions by default
+and replication factor one. It also sets `cleanup.policy=compact` for
+`user-settings`. `gateway`, `commander`, `streams-app` and `storage` wait for
+initialization before producing or consuming.
 
-The one-shot `kafka-init` service creates the required topics before
-`streams-app` starts. The `commander` bridges heat-pump commands and sensor
-alerts to MQTT, and forwards MQTT settings to the compacted `user-settings`
+The P3-P8 processing pipelines use the in-memory validated stream before the
+application writes records to `clean-readings`; they do not consume that Kafka
 topic.
 
-### Message formats
+Raw and clean readings use `<user>/<room>` keys so each sensor's readings and
+status are ordered and its state is isolated. Settings, statistics and bills
+are keyed by `<user>` because they apply to the whole home. The reading stream
+is re-keyed and repartitioned by user before the settings join and per-user
+aggregations, so records from different rooms in one home reach the same task.
+The leaderboard deliberately re-keys all users to `all`; this makes one
+complete ranking possible but is a throughput bottleneck.
 
-`raw-readings` value, as written by the gateway:
+## Stream processing
 
-```json
-{"user": "user1", "room": "room1", "event_type": "temperature",
- "timestamp": "2026-10-29T15:33:11.123456", "value": 19.5,
- "source_topic": "room1/temperature"}
-```
+### P2: Validation, daily errors and sensor health
 
-For `<room>/heatpump` messages the record has `"event_type": "heatpump_status"`
-and `"status": 0|1` instead of `value`. The gateway discards messages that are
-not valid JSON or have the wrong field types, and logs them.
+`streams-app` rejects empty or malformed JSON, non-numeric and non-finite
+values, sensor error value `100.0`, temperatures outside `-30..60`, and
+heat-pump statuses other than `0` or `1`. Invalid records are logged and do
+not stop the application. The error count key includes the sensor key and the
+date from the simulated reading timestamp; if that timestamp cannot be read,
+the Kafka record date is used. The existing state store name remains
+`sensor-error-counts-store`.
 
-The user is fixed per gateway through the `USER_ID` variable (default `user1`).
+For every invalid record that brings the count to or above `ERROR_THRESHOLD`
+(default `3`), the application writes the existing
+`SENSOR_ERROR_THRESHOLD_EXCEEDED` format to `sensor-alerts`, adding `day` to
+the existing fields. Every count update also goes to `sensor-health` with
+`status` `OK` or `NEEDS_MAINTENANCE`.
 
-## 2. Stream processing (`HeatPumpStreamsApp.java`)
+### P3-P4: Settings and hysteresis control
 
-All pipelines are in one Kafka Streams application (one `application.id`, one
-topology). The topology is also printed in the `streams-app` log at startup
-(`=== TOPOLOGY DESCRIBE ===`).
+`user-settings` is a KTable with state store `user-settings-store`. The latest
+setting for a user applies to all of that user's rooms. The default with no
+setting is `{"mode":"comfort"}`. Mode ranges are comfort 20-25, eco 17-20,
+and away 12-14. A numeric `min` and `max` overrides the mode range; otherwise
+a numeric `target_temp` uses `[target_temp, target_temp + 1]`.
 
-### Validation and cleaning
+For each room, temperature below 12 turns the pump on for frost protection;
+otherwise temperature below the range minimum turns it on and temperature
+above the maximum turns it off. Within the range it keeps the previous state
+(or stays off on the first reading). The `heatpump-last-state-store` is keyed
+by `<user>/<room>`. A `heatpump-commands` record is emitted only when that
+state changes. Commands include `target_temp` (the minimum), `min`, `max`,
+`reason`, `mode`, `temperature` and `status`.
 
-Every record of `raw-readings` is parsed and checked:
+The commander publishes command status to `<room>/heatpump` over MQTT. The
+gateway ingests those status messages as `heatpump_status` readings; this is
+the feedback used by billing.
 
-- empty payload, malformed JSON, missing or non-numeric `value`: invalid
-- `NaN` or infinite values: invalid
-- `value == 100.0`: invalid (the sensor error value)
-- value below `-30.0` or above `60.0`: invalid
-- `heatpump_status` events: `status` must be `0` or `1`
+### P5: Simulated-hour home statistics
 
-Valid records are written to `clean-readings` and to InfluxDB (measurement
-`clean_readings`). Invalid ones are logged and counted; a bad message does not
-stop the application.
+For each user's clean temperature readings, the hour window is
+`yyyy-MM-ddTHH` from the simulated timestamp. The `home-stats-store` stores
+count, sum, minimum and maximum by user and window. Older windows for the
+same user are deleted when a later window arrives. Output remains keyed by
+user and includes `window`, `count`, `sum`, `avg_temp`, `min_temp` and
+`max_temp`.
 
-### Fault counting and alerts
+### P6: Daily energy bill
 
-Invalid records are grouped by key and counted in the state store
-`sensor-error-counts-store`. Once the count of a key is at least
-`ERROR_THRESHOLD` (default 3), a `SENSOR_ERROR_THRESHOLD_EXCEEDED` alert is
-written to `sensor-alerts`. The count is a running total and is not reset;
-the alert is emitted again for each further invalid record of that key.
+The bill processor consumes `clean-readings`, using `heatpump_status` events
+to maintain each room's actual pump state. Each temperature reading while a
+pump is on represents one simulated minute. Defaults are 2.0 kW and
+`REPORT_INTERVAL_HOURS=0.0166667`; energy is billed using the reading's
+simulated hour:
 
-```json
-{"key": "user1/room1", "error_count": 3, "threshold": 3,
- "alert": "SENSOR_ERROR_THRESHOLD_EXCEEDED", "timestamp": "..."}
-```
+| Simulated hours | Tariff | Price |
+|---|---|---:|
+| 00:00-08:00 | night | €0.10/kWh |
+| 08:00-18:00 | day | €0.15/kWh |
+| 18:00-22:00 | peak | €0.25/kWh |
+| 22:00-24:00 | day | €0.15/kWh |
 
-### User settings and actuation
+`energy-bill-store` retains daily totals per user and resets when the
+simulated date changes. `energy-bill` includes `day`, `minutes_on`, `tariff`,
+`kwh_added`, `total_kwh`, `price_per_kwh` and `total_cost`. The configured
+`ENERGY_PRICE_PER_KWH` is used only when the simulated timestamp is invalid.
 
-`user-settings` is read as a KTable (state store `user-settings-store`), so the
-latest setting of each user is always available. Example values:
+### P7: Alerts
 
-```json
-{"mode": "comfort"}
-{"mode": "eco"}
-{"mode": "away"}
-{"mode": "comfort", "target_temp": 23}
-```
+The `sensor-last-seen-store` tracks every raw room message, including invalid
+readings. A wall-clock check every ten seconds emits one `DEAD_SENSOR` alert
+after a room is silent for more than 60 seconds. A new message clears the
+dead flag. The `range-state-store` emits one `OUT_OF_SAFE_RANGE` alert when a
+clean temperature crosses below 12 or above 30; another alert is allowed after
+the room returns to range. P2 maintenance alerts are also forwarded to
+`alerts`. The commander forwards every `alerts` record to `<user>/alerts` on
+MQTT. These use `type`, `user`, `room`, `message`, optional `value` and
+`timestamp`.
 
-Clean temperature readings are re-keyed by user and left-joined with the
-settings table. If the user has no settings yet, the default is mode `comfort`
-with target 21.0. The target temperature is the value of `target_temp` if
-present, otherwise by mode: `eco` 18.0, `away` 12.0, anything else 21.0.
+### P8: Daily leaderboard
 
-The heat pump of a room should be ON when the temperature is below the target,
-otherwise OFF. For `away`, this means it only turns on below 12.0 for frost
-protection. The last state of each room is kept in `heatpump-last-state-store`,
-and a command is only written to
-`heatpump-commands` when the desired state differs from the stored one. The
-first reading of a room always produces a command, because there is no
-previous state.
+Comfort is the percentage of that user's simulated-day temperature readings
+within the same mode/custom range used by actuation. The leaderboard combines
+the latest daily cost and comfort per user. `leaderboard` is keyed by `all`;
+`by_cost` ranks ascending cost and `by_comfort` ranks descending percentage.
+The wall-clock publish interval defaults to 1440 seconds and can be lowered
+for tests.
 
-```json
-{"user": "user1", "room": "room1", "command": "ON", "status": 1,
- "mode": "comfort", "temperature": 19.5, "target_temp": 21.0,
- "reason": "mode_target_control", "timestamp": "..."}
-```
+## InfluxDB storage
 
-`reason` is `antifreeze_protection` when the temperature is below 12.0.
+`gateway` writes `raw_readings`; `streams-app` writes `clean_readings`.
+`storage` consumes the output topics from the table above with Kafka consumer
+group `storage` and `auto_offset_reset=earliest`. It writes:
 
-### Statistics and energy estimate
-
-For each user, the store `home-stats-store` keeps the running `count`, `sum`,
-`min_raw` and `max_raw` of all clean temperature readings of all rooms, and
-every update is written to `home-statistics` with `avg_temp`, `min_temp` and
-`max_temp` (rounded to 2 decimals). These statistics are over the whole run,
-not over time windows.
-
-The energy estimate reads `heatpump-commands`. Each `ON` command adds
-`HEATPUMP_POWER_KW * REPORT_INTERVAL_HOURS` kWh and that times
-`ENERGY_PRICE_PER_KWH` in cost to the user's total (state store
-`energy-bill-store`). `OFF` commands add nothing. The result goes to
-`energy-bill` with `total_kwh` and `total_cost`. This is an estimate per ON
-command; it does not measure how long the pump was actually on.
-
-## 3. Configuration
-
-Set in `docker-compose.yml` unless noted.
-
-| Variable | Used by | Default |
+| Measurement | Tags | Fields |
 |---|---|---|
-| `KAFKA_BOOTSTRAP_SERVERS` | gateway, streams-app, commander | `kafka:9092` (compose); `localhost:9092` in the Java code |
-| `KAFKA_APPLICATION_ID` | streams-app | `heatpump-streams-app-v2` (compose) |
+| `home_statistics` | `user`, `window` | `count`, `avg_temp`, `min_temp`, `max_temp` |
+| `energy_bill` | `user`, `day` | `total_kwh`, `total_cost`, `minutes_on` |
+| `alerts` | `type`, `user`, `room` | `message`, optional `value` |
+| `sensor_health` | `user`, `room`, `status` | `error_count` |
+| `heatpump_commands` | `user`, `room` | `status`, `temperature` |
+| `leaderboard` | `day`, `user` | `rank_cost`, `total_cost`, `rank_comfort`, `comfort_pct` |
+
+Malformed storage messages are logged and skipped. The service does not
+duplicate raw or clean readings.
+
+## Configuration
+
+Values below are the Compose values or code defaults. Set Compose-overridden
+variables in the environment before running `docker compose up`.
+
+| Variable | Service | Default |
+|---|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | gateway, commander, storage, streams-app | `kafka:9092` in Compose |
+| `KAFKA_APPLICATION_ID` | streams-app | `heatpump-streams-app-v2` in Compose |
+| `TOPIC_PARTITIONS` | kafka-init | `3` |
 | `ERROR_THRESHOLD` | streams-app | `3` |
-| `HEATPUMP_POWER_KW` | streams-app (code default, not in compose) | `2.5` |
-| `ENERGY_PRICE_PER_KWH` | streams-app (code default, not in compose) | `0.18` |
-| `REPORT_INTERVAL_HOURS` | streams-app (code default, not in compose) | `1.0` |
+| `NUM_STREAM_THREADS` | streams-app | `1` |
+| `MAX_POLL_INTERVAL_MS` | streams-app | unset; Kafka default is used |
+| `ACTUATE_SLEEP_MS` | streams-app | `0` |
+| `LEADERBOARD_INTERVAL_SECONDS` | streams-app | `1440` |
+| `HEATPUMP_POWER_KW` | streams-app | `2.0` |
+| `REPORT_INTERVAL_HOURS` | streams-app | `0.0166667` |
+| `ENERGY_PRICE_PER_KWH` | streams-app | `0.18` fallback |
 | `MQTT_HOST` | gateway, sensors, commander | `mosquitto` |
-| `USER_ID` | gateway (code default) | `user1` |
-| `INFLUXDB_URL` | gateway, streams-app | `http://influxdb:8086` |
-| `INFLUXDB_ORG` | gateway, streams-app | `iot-org` |
-| `INFLUXDB_BUCKET` | gateway, streams-app | `iot-bucket` |
-| `INFLUXDB_TOKEN` | gateway, streams-app | `my-super-secret-iot-token` |
+| `USER_ID` | gateway | `user1` |
+| `INFLUXDB_URL` | gateway, streams-app, storage | `http://influxdb:8086` |
+| `INFLUXDB_ORG` | gateway, streams-app, storage | `iot-org` |
+| `INFLUXDB_BUCKET` | gateway, streams-app, storage | `iot-bucket` |
+| `INFLUXDB_TOKEN` | gateway, streams-app, storage | `my-super-secret-iot-token` |
 
-The topic names can also be overridden in `streams-app` through `KAFKA_RAW_TOPIC`,
-`KAFKA_CLEAN_TOPIC`, `KAFKA_ALERT_TOPIC`, `KAFKA_USER_SETTINGS_TOPIC`,
-`KAFKA_COMMANDS_TOPIC`, `KAFKA_STATS_TOPIC` and `KAFKA_BILL_TOPIC`.
+Topic environment overrides in `streams-app` are `KAFKA_RAW_TOPIC`,
+`KAFKA_CLEAN_TOPIC`, `KAFKA_ALERT_TOPIC`, `KAFKA_UNIFIED_ALERT_TOPIC`,
+`KAFKA_SENSOR_HEALTH_TOPIC`, `KAFKA_USER_SETTINGS_TOPIC`,
+`KAFKA_COMMANDS_TOPIC`, `KAFKA_STATS_TOPIC`, `KAFKA_BILL_TOPIC` and
+`KAFKA_LEADERBOARD_TOPIC`. The defaults match the topic names in this
+document.
 
-The InfluxDB credentials above are for local development only.
+## Run and test with Docker Compose
 
-## 4. Running and testing
+Requirements: Docker Desktop with Compose v2.
 
-Requirements: Docker with Compose v2.
-
-### Build, start, logs, stop
-
-```bash
-docker compose up --build -d      # build images and start everything
-docker compose ps                 # all services should be running / healthy
-docker compose logs -f gateway    # ingested readings
+```powershell
+docker compose up --build -d
+docker compose ps
 docker compose logs -f streams-app
+docker compose logs -f gateway
 docker compose logs -f commander
-docker compose down               # stop, keep Kafka and InfluxDB data
-docker compose down -v            # stop and delete the volumes
+docker compose logs -f storage
 ```
 
-### Topics
+To stop while keeping data, run `docker compose down`. To remove Kafka and
+InfluxDB data as well, run `docker compose down -v`.
 
-The one-shot `kafka-init` service creates the required topics at startup,
-including compacted `user-settings`. `streams-app` waits for initialization to
-complete before it starts.
+### Settings over MQTT
 
-Kafka advertises itself as `kafka:9092`, so the console tools must be run
-inside the `kafka` container. Open a shell there (this also avoids quoting
-problems with JSON on Windows):
+The commander subscribes to `+/settings`, validates JSON objects and writes
+them to `user-settings` using the first topic segment as key:
 
-```bash
+```powershell
+docker compose exec mosquitto mosquitto_pub -h localhost -t user1/settings -m '{"mode":"comfort","min":21,"max":24}'
+docker compose exec mosquitto mosquitto_pub -h localhost -t user1/settings -m '{"mode":"eco"}'
+```
+
+### Read and write Kafka records
+
+Open a Kafka shell:
+
+```powershell
 docker compose exec kafka bash
 cd /opt/kafka/bin
 ```
 
-All commands below are run in that shell. Open a second shell the same way to
-watch the output topics while you produce.
-
-### Check that the pipeline is alive
+In that shell, these commands show keyed records:
 
 ```bash
-./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic raw-readings \
-  --property print.key=true --max-messages 3
-./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic clean-readings \
-  --property print.key=true --max-messages 3
+./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic raw-readings --property print.key=true
+./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic clean-readings --property print.key=true
+./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic heatpump-commands --property print.key=true
+./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic alerts --property print.key=true
+./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic sensor-health --property print.key=true
 ```
 
-Both should show `user1/<room>` keys. From the host, InfluxDB can be queried
-with:
+To test the leaderboard with a second user, set a comfort range, then publish
+a pump status and two readings. The Kafka console producer accepts `key|JSON`
+when `parse.key` is enabled:
 
-```bash
-docker compose exec influxdb influx query --org iot-org --token my-super-secret-iot-token \
-  'from(bucket:"iot-bucket") |> range(start:-1h) |> filter(fn:(r) => r._measurement == "raw_readings" or r._measurement == "clean_readings") |> limit(n:5)'
+```powershell
+@'
+user2|{"mode":"comfort","min":21,"max":24}
+'@ | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic user-settings --property parse.key=true --property 'key.separator=|'
+
+@'
+user2/room1|{"user":"user2","room":"room1","event_type":"heatpump_status","timestamp":"2026-12-02T12:00:00","status":1}
+user2/room1|{"user":"user2","room":"room1","event_type":"temperature","timestamp":"2026-12-02T12:01:00","value":22}
+user2/room1|{"user":"user2","room":"room1","event_type":"temperature","timestamp":"2026-12-02T12:02:00","value":26}
+'@ | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic raw-readings --property parse.key=true --property 'key.separator=|'
 ```
 
-The UI is at http://localhost:8086 (user `admin`, password `adminpassword123`).
+Watch `heatpump-commands`, `home-statistics`, `energy-bill` and `leaderboard`.
+The leaderboard's default publish interval is 1440 seconds. To test sooner,
+set `$env:LEADERBOARD_INTERVAL_SECONDS = "60"` in PowerShell before starting or
+recreating `streams-app`, then wait for the next wall-clock tick.
 
-### Test 1: normal readings and ON/OFF commands
+Send invalid sensor values to check daily health and maintenance reporting:
 
-The live sensors also publish for `user1`, so the tests below use a separate
-user, `user9`, to keep the results clear. Define a small helper first:
-
-```bash
-send() { echo "$1|$2" | ./kafka-console-producer.sh --bootstrap-server kafka:9092 \
-  --topic $3 --property parse.key=true --property "key.separator=|"; }
-r() { send "user9/$1" "{\"user\":\"user9\",\"room\":\"$1\",\"event_type\":\"temperature\",\"timestamp\":\"2026-10-29T15:00:00\",\"value\":$2}" raw-readings; }
+```powershell
+@'
+user2/room2|{"user":"user2","room":"room2","event_type":"temperature","timestamp":"2026-12-02T12:00:00","value":100}
+user2/room2|{"user":"user2","room":"room2","event_type":"temperature","timestamp":"2026-12-02T12:01:00","value":100}
+user2/room2|{"user":"user2","room":"room2","event_type":"temperature","timestamp":"2026-12-02T12:02:00","value":100}
+'@ | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic raw-readings --property parse.key=true --property 'key.separator=|'
 ```
 
-```bash
-r room1 19.5     # below default target 21.0 -> ON
-r room1 19.8     # still ON, no new command
-r room1 22.0     # above target -> OFF
+Query stored measurements:
+
+```powershell
+docker compose exec influxdb influx query --org iot-org --token my-super-secret-iot-token 'from(bucket:"iot-bucket") |> range(start:-1h) |> filter(fn:(r) => r._measurement == "home_statistics" or r._measurement == "energy_bill" or r._measurement == "alerts" or r._measurement == "sensor_health" or r._measurement == "heatpump_commands" or r._measurement == "leaderboard") |> limit(n:20)'
 ```
 
-Watch:
+The InfluxDB UI is at http://localhost:8086 (local development user
+`admin`, password `adminpassword123`).
 
-```bash
-./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic heatpump-commands \
-  --property print.key=true --from-beginning
-```
+## Scaling and Kubernetes
 
-Expected for `user9`: one `ON` command, then one `OFF` command, nothing in between.
+The scaling profile and experiment steps are in
+[docs/scaling-experiment.md](docs/scaling-experiment.md). The Minikube
+manifests and Windows PowerShell instructions are in [k8s/README.md](k8s/README.md).
+The Kubernetes manifests are provided for local experimentation and have not
+been run in Minikube.
 
-### Test 2: sensor faults and alerts
+## Repository structure
 
-```bash
-r room2 100
-r room2 100
-r room2 100
-r room2 21.0     # valid, goes to clean-readings
-```
-
-```bash
-./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic sensor-alerts \
-  --property print.key=true --from-beginning
-```
-
-With the default threshold of 3, a `SENSOR_ERROR_THRESHOLD_EXCEEDED` alert for
-`user9/room2` appears on the third invalid reading. A message such as
-`send user9/room2 'not json' raw-readings` is logged as `[INVALID_READING]`
-(reason `malformed_json`) and the application keeps running.
-
-### Test 3: mode and target temperature changes
-
-Publish a setting over MQTT. The commander validates the JSON and writes it to
-`user-settings` with key `user1`:
-
-```bash
-docker compose exec mosquitto mosquitto_pub -h localhost -t user1/settings -m '{"mode":"eco"}'
-```
-
-For isolated stream tests, settings can also be sent with the Kafka console
-producer as below:
-
-```bash
-send user9 '{"mode":"eco"}' user-settings
-sleep 2
-r room3 17.5     # below eco target 18.0 -> ON
-r room3 18.5     # above target -> OFF
-```
-
-```bash
-send user9 '{"mode":"comfort","target_temp":23}' user-settings
-sleep 2
-r room3 22.0     # below the custom target 23 -> ON
-```
-
-Frost protection with `away`:
-
-```bash
-send user9 '{"mode":"away"}' user-settings
-sleep 2
-r room1 11.0     # below 12.0 -> ON, reason antifreeze_protection
-```
-
-Each step should show up in `heatpump-commands` with the matching `mode`,
-`target_temp` and `reason`. Settings changes take effect on the next reading,
-without restarting anything.
-
-### Test 4: statistics and energy bill
-
-```bash
-./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic home-statistics \
-  --property print.key=true --from-beginning
-./kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic energy-bill \
-  --property print.key=true --from-beginning
-```
-
-Look for the `user9` key. `home-statistics` shows `count`, `avg_temp`,
-`min_temp` and `max_temp` increasing with each reading. `energy-bill` grows by
-`2.5 kWh` and `0.45` cost for each `ON` command with the defaults, and stays
-the same for `OFF` commands.
-
-## 5. Repository structure
-
-```
+```text
 .
-├── docker-compose.yml            Compose services, including kafka-init
+├── docker-compose.yml
 ├── README.md
-├── mosquitto/
-│   └── mosquitto.conf
-├── sensor_temperature/          temperature sensor container (one per room)
-│   ├── Dockerfile
-│   ├── controller.py
-│   ├── timeseries_get.py
-│   ├── requirements.txt
-│   └── timeseries_sim/README.md
-├── gateway/                     MQTT -> Kafka + InfluxDB (raw data)
-│   ├── Dockerfile
-│   ├── ingestor.py
-│   └── requirements.txt
+├── mosquitto/mosquitto.conf
+├── sensor_temperature/          original sensor (unchanged)
+├── gateway/                     MQTT -> Kafka and raw InfluxDB writes
 ├── commander/                   Kafka commands/alerts <-> MQTT settings
-│   ├── Dockerfile
-│   ├── commander.py
-│   └── requirements.txt
-└── streams-app/                 Kafka Streams application (Java 21, Maven)
-    ├── Dockerfile
-    ├── pom.xml
-    └── src/main/java/com/iot/streams/HeatPumpStreamsApp.java
+├── storage/                     Kafka -> InfluxDB output measurements
+├── streams-app/                 Java 21 Kafka Streams application
+├── docs/
+│   ├── scaling-experiment.md
+│   └── topology.txt
+└── k8s/
+    ├── stack.yaml
+    └── README.md
 ```
 
-## 6. Known limitations
+## Known limitations
 
-- Only raw readings (gateway) and clean readings (streams-app) are written to
-  InfluxDB. Statistics, bills and alerts are only in their Kafka topics.
-- Fault counts and statistics are running totals, not per simulated day or per
-  time window. The bill is an estimate per ON command with a single flat price.
-- There is no dead-sensor alert, no out-of-range alert for 12 / 30 degrees and
-  no leaderboard.
-- Topics have one partition and the application runs one instance with the
-  default number of stream threads. Scaling and failover were not tested, and
-  the Kubernetes/minikube deployment is not included.
-- Kafka Streams state directories are inside the container; after `docker
-  compose down` the state is rebuilt from the changelog topics.
+- Kafka is a single broker with replication factor one; it is not broker-HA.
+- The leaderboard uses one global key and therefore limits ranking throughput.
+- The Kubernetes manifests use `emptyDir` for Kafka and InfluxDB data and are
+  not a production persistence setup.
+- Minikube is not installed in the current environment, so the Kubernetes
+  manifests were not deployed or tested.
+- The Compose InfluxDB credentials and token are development values only.

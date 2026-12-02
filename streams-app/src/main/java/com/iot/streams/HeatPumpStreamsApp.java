@@ -105,6 +105,8 @@ public class HeatPumpStreamsApp {
                 Consumed.with(Serdes.String(), Serdes.String())
         );
 
+        // Raw sensor records use user/room keys so one room's events stay ordered together.
+        // P7: Track all raw room messages, including invalid readings, to detect silent sensors.
         String sensorLastSeenStoreName = "sensor-last-seen-store";
         builder.addStateStore(
                 Stores.keyValueStoreBuilder(
@@ -152,6 +154,7 @@ public class HeatPumpStreamsApp {
 
         cleanStream.to(cleanTopic, Produced.with(Serdes.String(), Serdes.String()));
 
+        // P7: Remember each room's range state so alerts fire only on entry into an unsafe range.
         String rangeStateStoreName = "range-state-store";
         builder.addStateStore(
                 Stores.keyValueStoreBuilder(
@@ -166,7 +169,7 @@ public class HeatPumpStreamsApp {
                 .filter((key, alert) -> alert != null)
                 .to(unifiedAlertTopic, Produced.with(Serdes.String(), Serdes.String()));
 
-        // P2: Brojac gresaka i alarm praga
+        // P2: Count errors per sensor and simulated day; emit threshold alerts and health reports.
         KStream<String, ValidationResult> invalidStream = validatedStream
                 .filter((k, res) -> res != null && !res.valid);
 
@@ -240,14 +243,14 @@ public class HeatPumpStreamsApp {
                 })
                 .to(sensorHealthTopic, Produced.with(Serdes.String(), Serdes.String()));
 
-        // P3: User settings KTable (key = user, value = JSON sa mode / target_temp)
+        // P3: Settings use the user key because one mode and comfort range apply to the whole home.
         KTable<String, String> userSettingsTable = builder.table(
                 settingsTopic,
                 Consumed.with(Serdes.String(), Serdes.String()),
                 Materialized.as("user-settings-store")
         );
 
-        // P4: Actuate na ocitanjima temperature po user-u (salje komandu samo na promjeni stanja)
+        // P4: Re-key and repartition by user so each home's readings co-partition with its settings.
         KStream<String, String> tempCleanByUser = cleanStream
                 .filter((k, json) -> {
                     try {
@@ -276,13 +279,14 @@ public class HeatPumpStreamsApp {
                         HeatPumpStreamsApp::buildJoinedPayload
                 );
 
+        // Actuation state stays keyed by user/room so every heat pump changes independently.
         KStream<String, String> commandStream = joinedReadings
                 .processValues(new ActuateProcessorSupplier(pumpStateStoreName, actuateSleepMs), pumpStateStoreName)
                 .filter((k, cmdJson) -> cmdJson != null);
 
         commandStream.to(commandsTopic, Produced.with(Serdes.String(), Serdes.String()));
 
-        // P5: Home Statistics (prosjek, min, max i broj ocitanja po user-u)
+        // P5: User-keyed hourly statistics combine all rooms in one home and window.
         String statsStoreName = "home-stats-store";
         builder.addStateStore(
                 Stores.keyValueStoreBuilder(
@@ -298,7 +302,7 @@ public class HeatPumpStreamsApp {
 
         statsStream.to(statsTopic, Produced.with(Serdes.String(), Serdes.String()));
 
-        // P6: Energy Bill (procjena kWh i troska na osnovu ON/OFF komandi i rada pumpe)
+        // P6: Re-key by user so pump status from every room contributes to one daily bill.
         String billStoreName = "energy-bill-store";
         builder.addStateStore(
                 Stores.keyValueStoreBuilder(
@@ -319,6 +323,7 @@ public class HeatPumpStreamsApp {
 
         billStream.to(billTopic, Produced.with(Serdes.String(), Serdes.String()));
 
+        // P8: Count in-range readings per user and simulated day using the joined settings.
         String comfortStoreName = "comfort-counts-store";
         builder.addStateStore(
                 Stores.keyValueStoreBuilder(
@@ -339,6 +344,7 @@ public class HeatPumpStreamsApp {
                         Serdes.String()
                 )
         );
+        // The single "all" key joins every user's scores; it is a deliberate global scalability bottleneck.
         KStream<String, String> leaderboardInputs = billStream
                 .mapValues(value -> leaderboardEvent("cost", value))
                 .merge(comfortStream.mapValues(value -> leaderboardEvent("comfort", value)))
