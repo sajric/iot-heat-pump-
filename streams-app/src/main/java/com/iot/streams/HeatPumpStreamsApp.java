@@ -19,6 +19,9 @@ import org.apache.kafka.streams.kstream.KStream;
 import org.apache.kafka.streams.kstream.KTable;
 import org.apache.kafka.streams.kstream.Materialized;
 import org.apache.kafka.streams.kstream.Produced;
+import org.apache.kafka.streams.kstream.Transformer;
+import org.apache.kafka.streams.kstream.TransformerSupplier;
+import org.apache.kafka.streams.processor.ProcessorContext;
 import org.apache.kafka.streams.processor.api.FixedKeyProcessor;
 import org.apache.kafka.streams.processor.api.FixedKeyProcessorContext;
 import org.apache.kafka.streams.processor.api.FixedKeyProcessorSupplier;
@@ -33,6 +36,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -51,6 +55,7 @@ public class HeatPumpStreamsApp {
         String rawTopic = System.getenv().getOrDefault("KAFKA_RAW_TOPIC", "raw-readings");
         String cleanTopic = System.getenv().getOrDefault("KAFKA_CLEAN_TOPIC", "clean-readings");
         String alertTopic = System.getenv().getOrDefault("KAFKA_ALERT_TOPIC", "sensor-alerts");
+        String sensorHealthTopic = System.getenv().getOrDefault("KAFKA_SENSOR_HEALTH_TOPIC", "sensor-health");
         String settingsTopic = System.getenv().getOrDefault("KAFKA_USER_SETTINGS_TOPIC", "user-settings");
         String commandsTopic = System.getenv().getOrDefault("KAFKA_COMMANDS_TOPIC", "heatpump-commands");
         String statsTopic = System.getenv().getOrDefault("KAFKA_STATS_TOPIC", "home-statistics");
@@ -93,52 +98,30 @@ public class HeatPumpStreamsApp {
                 Consumed.with(Serdes.String(), Serdes.String())
         );
 
-        KStream<String, ValidationResult> validatedStream = rawStream.map((key, rawValue) -> {
-            String effectiveKey = (key != null && !key.isBlank()) ? key : "unknown";
-            if (rawValue == null || rawValue.isBlank()) {
-                return KeyValue.pair(effectiveKey, ValidationResult.invalid(effectiveKey, "empty_payload", rawValue));
-            }
+        KStream<String, ValidationResult> validatedStream = rawStream.transform(
+                new TransformerSupplier<>() {
+                    @Override
+                    public Transformer<String, String, KeyValue<String, ValidationResult>> get() {
+                        return new Transformer<>() {
+                            private ProcessorContext context;
 
-            try {
-                JsonNode node = MAPPER.readTree(rawValue);
-                String room = node.hasNonNull("room") ? node.get("room").asText() : effectiveKey;
-                String eventType = node.hasNonNull("event_type") ? node.get("event_type").asText() : "temperature";
-                String resolvedKey = node.hasNonNull("user") && node.hasNonNull("room")
-                        ? node.get("user").asText() + "/" + room
-                        : effectiveKey;
+                            @Override
+                            public void init(ProcessorContext context) {
+                                this.context = context;
+                            }
 
-                if ("heatpump_status".equals(eventType)) {
-                    if (!node.has("status") || !node.get("status").canConvertToInt()) {
-                        return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "invalid_status", rawValue));
+                            @Override
+                            public KeyValue<String, ValidationResult> transform(String key, String rawValue) {
+                                return validateReading(key, rawValue, context.timestamp());
+                            }
+
+                            @Override
+                            public void close() {
+                            }
+                        };
                     }
-                    int status = node.get("status").asInt();
-                    if (status != 0 && status != 1) {
-                        return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "status_out_of_range", rawValue));
-                    }
-                    return KeyValue.pair(resolvedKey, ValidationResult.valid(resolvedKey, rawValue));
                 }
-
-                if (!node.has("value") || !node.get("value").isNumber()) {
-                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "missing_or_non_numeric_value", rawValue));
-                }
-
-                double val = node.get("value").asDouble();
-                if (Double.isNaN(val) || Double.isInfinite(val)) {
-                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "non_finite_value", rawValue));
-                }
-
-                if (Math.abs(val - 100.0) < 1e-9) {
-                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "sensor_error_value_100", rawValue));
-                }
-                if (val < -30.0 || val > 60.0) {
-                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "temperature_out_of_range", rawValue));
-                }
-
-                return KeyValue.pair(resolvedKey, ValidationResult.valid(resolvedKey, rawValue));
-            } catch (Exception ex) {
-                return KeyValue.pair(effectiveKey, ValidationResult.invalid(effectiveKey, "malformed_json", rawValue));
-            }
-        });
+        );
 
         KStream<String, String> cleanStream = validatedStream
                 .filter((k, res) -> res != null && res.valid)
@@ -157,24 +140,49 @@ public class HeatPumpStreamsApp {
         Serde<ValidationResult> validationSerde = new ValidationResultSerde();
 
         KTable<String, Long> errorCounts = invalidStream
+                .selectKey((key, result) -> key + "|" + result.day)
                 .groupByKey(Grouped.with(Serdes.String(), validationSerde))
                 .count(Materialized.as("sensor-error-counts-store"));
 
-        KStream<String, String> alertsStream = errorCounts.toStream()
+        KStream<String, Long> errorCountUpdates = errorCounts.toStream();
+
+        KStream<String, String> alertsStream = errorCountUpdates
                 .filter((k, count) -> count != null && count >= errorThreshold)
                 .map((k, count) -> {
+                    int daySeparator = k.lastIndexOf('|');
+                    String sensorKey = daySeparator < 0 ? k : k.substring(0, daySeparator);
+                    String day = daySeparator < 0 ? "" : k.substring(daySeparator + 1);
                     ObjectNode alert = MAPPER.createObjectNode();
-                    alert.put("key", k);
+                    alert.put("key", sensorKey);
+                    alert.put("day", day);
                     alert.put("error_count", count);
                     alert.put("threshold", errorThreshold);
                     alert.put("alert", "SENSOR_ERROR_THRESHOLD_EXCEEDED");
                     alert.put("timestamp", Instant.now().toString());
                     String json = alert.toString();
                     System.out.println("[ALERT] " + json);
-                    return KeyValue.pair(k, json);
+                    return KeyValue.pair(sensorKey, json);
                 });
 
         alertsStream.to(alertTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        errorCountUpdates
+                .map((k, count) -> {
+                    int daySeparator = k.lastIndexOf('|');
+                    String sensorKey = daySeparator < 0 ? k : k.substring(0, daySeparator);
+                    String day = daySeparator < 0 ? "" : k.substring(daySeparator + 1);
+                    ObjectNode report = MAPPER.createObjectNode();
+                    report.put("key", sensorKey);
+                    report.put("day", day);
+                    report.put("error_count", count);
+                    report.put("threshold", errorThreshold);
+                    report.put("status", count >= errorThreshold ? "NEEDS_MAINTENANCE" : "OK");
+                    report.put("timestamp", Instant.now().toString());
+                    String json = report.toString();
+                    System.out.println("[SENSOR_HEALTH] " + json);
+                    return KeyValue.pair(sensorKey, json);
+                })
+                .to(sensorHealthTopic, Produced.with(Serdes.String(), Serdes.String()));
 
         // P3: User settings KTable (key = user, value = JSON sa mode / target_temp)
         KTable<String, String> userSettingsTable = builder.table(
@@ -281,6 +289,75 @@ public class HeatPumpStreamsApp {
             e.printStackTrace();
             System.exit(1);
         }
+    }
+
+    private static KeyValue<String, ValidationResult> validateReading(String key, String rawValue, long kafkaTimestamp) {
+        String effectiveKey = (key != null && !key.isBlank()) ? key : "unknown";
+        String day = extractSimulatedDay(rawValue, kafkaTimestamp);
+        if (rawValue == null || rawValue.isBlank()) {
+            return KeyValue.pair(effectiveKey,
+                    ValidationResult.invalid(effectiveKey, "empty_payload", rawValue, day));
+        }
+
+        try {
+            JsonNode node = MAPPER.readTree(rawValue);
+            String room = node.hasNonNull("room") ? node.get("room").asText() : effectiveKey;
+            String eventType = node.hasNonNull("event_type") ? node.get("event_type").asText() : "temperature";
+            String resolvedKey = node.hasNonNull("user") && node.hasNonNull("room")
+                    ? node.get("user").asText() + "/" + room
+                    : effectiveKey;
+
+            if ("heatpump_status".equals(eventType)) {
+                if (!node.has("status") || !node.get("status").canConvertToInt()) {
+                    return KeyValue.pair(resolvedKey,
+                            ValidationResult.invalid(resolvedKey, "invalid_status", rawValue, day));
+                }
+                int status = node.get("status").asInt();
+                if (status != 0 && status != 1) {
+                    return KeyValue.pair(resolvedKey,
+                            ValidationResult.invalid(resolvedKey, "status_out_of_range", rawValue, day));
+                }
+                return KeyValue.pair(resolvedKey, ValidationResult.valid(resolvedKey, rawValue));
+            }
+
+            if (!node.has("value") || !node.get("value").isNumber()) {
+                return KeyValue.pair(resolvedKey,
+                        ValidationResult.invalid(resolvedKey, "missing_or_non_numeric_value", rawValue, day));
+            }
+
+            double value = node.get("value").asDouble();
+            if (Double.isNaN(value) || Double.isInfinite(value)) {
+                return KeyValue.pair(resolvedKey,
+                        ValidationResult.invalid(resolvedKey, "non_finite_value", rawValue, day));
+            }
+            if (Math.abs(value - 100.0) < 1e-9) {
+                return KeyValue.pair(resolvedKey,
+                        ValidationResult.invalid(resolvedKey, "sensor_error_value_100", rawValue, day));
+            }
+            if (value < -30.0 || value > 60.0) {
+                return KeyValue.pair(resolvedKey,
+                        ValidationResult.invalid(resolvedKey, "temperature_out_of_range", rawValue, day));
+            }
+            return KeyValue.pair(resolvedKey, ValidationResult.valid(resolvedKey, rawValue));
+        } catch (Exception ex) {
+            return KeyValue.pair(effectiveKey,
+                    ValidationResult.invalid(effectiveKey, "malformed_json", rawValue, day));
+        }
+    }
+
+    private static String extractSimulatedDay(String rawValue, long kafkaTimestamp) {
+        if (rawValue != null) {
+            try {
+                JsonNode node = MAPPER.readTree(rawValue);
+                if (node.hasNonNull("timestamp")) {
+                    String timestamp = node.get("timestamp").asText();
+                    return LocalDate.parse(timestamp.substring(0, 10)).toString();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        Instant fallback = kafkaTimestamp >= 0 ? Instant.ofEpochMilli(kafkaTimestamp) : Instant.now();
+        return fallback.atZone(ZoneOffset.UTC).toLocalDate().toString();
     }
 
     private static String extractUser(String key, String json) {
@@ -678,24 +755,26 @@ public class HeatPumpStreamsApp {
         public String key;
         public String reason;
         public String cleanJson;
+        public String day;
 
         public ValidationResult() {
         }
 
-        private ValidationResult(boolean valid, String key, String reason, String cleanJson) {
+        private ValidationResult(boolean valid, String key, String reason, String cleanJson, String day) {
             this.valid = valid;
             this.key = key;
             this.reason = reason;
             this.cleanJson = cleanJson;
+            this.day = day;
         }
 
         static ValidationResult valid(String key, String json) {
-            return new ValidationResult(true, key, null, json);
+            return new ValidationResult(true, key, null, json, null);
         }
 
-        static ValidationResult invalid(String key, String reason, String raw) {
+        static ValidationResult invalid(String key, String reason, String raw, String day) {
             System.out.println("[INVALID_READING] key=" + key + " reason=" + reason + " raw=" + raw);
-            return new ValidationResult(false, key, reason, null);
+            return new ValidationResult(false, key, reason, null, day);
         }
     }
 
