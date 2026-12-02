@@ -1,4 +1,28 @@
-services:
+﻿services:
+  streams-app:
+    build:
+      context: ./streams-app
+    container_name: streams-app
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+    networks:
+      - internal_net
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_APPLICATION_ID: heatpump-streams-app-v2
+      KAFKA_RAW_TOPIC: raw-readings
+      KAFKA_CLEAN_TOPIC: clean-readings
+      KAFKA_ALERT_TOPIC: sensor-alerts
+      ERROR_THRESHOLD: "3"
+      INFLUXDB_URL: http://influxdb:8086
+      INFLUXDB_ORG: iot-org
+      INFLUXDB_BUCKET: iot-bucket
+      INFLUXDB_TOKEN: my-super-secret-iot-token
+
   mosquitto:
     image: eclipse-mosquitto:1.6.12
     ports:
@@ -8,15 +32,61 @@ services:
     networks:
       - internal_net
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/version' -C 1 -W 2",
-        ]
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/version' -C 1 -W 2"]
       interval: 5s
       timeout: 3s
       retries: 12
       start_period: 5s
+
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  influxdb:
+    image: influxdb:2.7
+    container_name: influxdb
+    ports:
+      - "8086:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: adminpassword123
+      DOCKER_INFLUXDB_INIT_ORG: iot-org
+      DOCKER_INFLUXDB_INIT_BUCKET: iot-bucket
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: my-super-secret-iot-token
+    volumes:
+      - influxdb_data:/var/lib/influxdb2
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "influx", "ping", "--host", "http://localhost:8086"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
 
   room1:
     build: sensor_temperature
@@ -87,8 +157,17 @@ services:
     build: gateway
     environment:
       MQTT_HOST: mosquitto
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      INFLUXDB_URL: http://influxdb:8086
+      INFLUXDB_ORG: iot-org
+      INFLUXDB_BUCKET: iot-bucket
+      INFLUXDB_TOKEN: my-super-secret-iot-token
     depends_on:
       mosquitto:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      influxdb:
         condition: service_healthy
     networks:
       - internal_net
@@ -96,3 +175,7 @@ services:
 networks:
   internal_net:
     driver: bridge
+
+volumes:
+  kafka_data:
+  influxdb_data:

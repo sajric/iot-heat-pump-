@@ -1,0 +1,685 @@
+package com.iot.streams;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.kafka.common.serialization.Deserializer;
+import org.apache.kafka.common.serialization.Serde;
+import org.apache.kafka.common.serialization.Serdes;
+import org.apache.kafka.common.serialization.Serializer;
+import org.apache.kafka.streams.KafkaStreams;
+import org.apache.kafka.streams.KeyValue;
+import org.apache.kafka.streams.StreamsBuilder;
+import org.apache.kafka.streams.StreamsConfig;
+import org.apache.kafka.streams.Topology;
+import org.apache.kafka.streams.kstream.Consumed;
+import org.apache.kafka.streams.kstream.Grouped;
+import org.apache.kafka.streams.kstream.KStream;
+import org.apache.kafka.streams.kstream.KTable;
+import org.apache.kafka.streams.kstream.Materialized;
+import org.apache.kafka.streams.kstream.Produced;
+import org.apache.kafka.streams.processor.api.FixedKeyProcessor;
+import org.apache.kafka.streams.processor.api.FixedKeyProcessorContext;
+import org.apache.kafka.streams.processor.api.FixedKeyProcessorSupplier;
+import org.apache.kafka.streams.processor.api.FixedKeyRecord;
+import org.apache.kafka.streams.state.KeyValueStore;
+import org.apache.kafka.streams.state.Stores;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+
+public class HeatPumpStreamsApp {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final double ANTIFREEZE_TEMP = 12.0;
+
+    public static void main(String[] args) {
+        String bootstrapServers = System.getenv().getOrDefault("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092");
+        String applicationId = System.getenv().getOrDefault("KAFKA_APPLICATION_ID", "heatpump-streams-app");
+        String rawTopic = System.getenv().getOrDefault("KAFKA_RAW_TOPIC", "raw-readings");
+        String cleanTopic = System.getenv().getOrDefault("KAFKA_CLEAN_TOPIC", "clean-readings");
+        String alertTopic = System.getenv().getOrDefault("KAFKA_ALERT_TOPIC", "sensor-alerts");
+        String settingsTopic = System.getenv().getOrDefault("KAFKA_USER_SETTINGS_TOPIC", "user-settings");
+        String commandsTopic = System.getenv().getOrDefault("KAFKA_COMMANDS_TOPIC", "heatpump-commands");
+        String statsTopic = System.getenv().getOrDefault("KAFKA_STATS_TOPIC", "home-statistics");
+        String billTopic = System.getenv().getOrDefault("KAFKA_BILL_TOPIC", "energy-bill");
+        int errorThreshold = Integer.parseInt(System.getenv().getOrDefault("ERROR_THRESHOLD", "3"));
+
+        double pumpPowerKw = Double.parseDouble(System.getenv().getOrDefault("HEATPUMP_POWER_KW", "2.5"));
+        double pricePerKwh = Double.parseDouble(System.getenv().getOrDefault("ENERGY_PRICE_PER_KWH", "0.18"));
+        double reportIntervalHours = Double.parseDouble(System.getenv().getOrDefault("REPORT_INTERVAL_HOURS", "1.0"));
+
+        InfluxWriter influxWriter = InfluxWriter.fromEnv();
+
+        System.out.println("Starting HeatPumpStreamsApp...");
+        System.out.println("Bootstrap servers: " + bootstrapServers);
+        System.out.println("Application ID: " + applicationId);
+        System.out.println("Topics -> raw: " + rawTopic + ", clean: " + cleanTopic + ", alerts: " + alertTopic
+                + ", settings: " + settingsTopic + ", commands: " + commandsTopic
+                + ", stats: " + statsTopic + ", bill: " + billTopic);
+
+        Properties props = new Properties();
+        props.put(StreamsConfig.APPLICATION_ID_CONFIG, applicationId);
+        props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        props.put(StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG, Serdes.String().getClass());
+        props.put(StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG, Serdes.String().getClass());
+
+        StreamsBuilder builder = new StreamsBuilder();
+
+        KStream<String, String> rawStream = builder.stream(
+                rawTopic,
+                Consumed.with(Serdes.String(), Serdes.String())
+        );
+
+        KStream<String, ValidationResult> validatedStream = rawStream.map((key, rawValue) -> {
+            String effectiveKey = (key != null && !key.isBlank()) ? key : "unknown";
+            if (rawValue == null || rawValue.isBlank()) {
+                return KeyValue.pair(effectiveKey, ValidationResult.invalid(effectiveKey, "empty_payload", rawValue));
+            }
+
+            try {
+                JsonNode node = MAPPER.readTree(rawValue);
+                String room = node.hasNonNull("room") ? node.get("room").asText() : effectiveKey;
+                String eventType = node.hasNonNull("event_type") ? node.get("event_type").asText() : "temperature";
+                String resolvedKey = node.hasNonNull("user") && node.hasNonNull("room")
+                        ? node.get("user").asText() + "/" + room
+                        : effectiveKey;
+
+                if ("heatpump_status".equals(eventType)) {
+                    if (!node.has("status") || !node.get("status").canConvertToInt()) {
+                        return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "invalid_status", rawValue));
+                    }
+                    int status = node.get("status").asInt();
+                    if (status != 0 && status != 1) {
+                        return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "status_out_of_range", rawValue));
+                    }
+                    return KeyValue.pair(resolvedKey, ValidationResult.valid(resolvedKey, rawValue));
+                }
+
+                if (!node.has("value") || !node.get("value").isNumber()) {
+                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "missing_or_non_numeric_value", rawValue));
+                }
+
+                double val = node.get("value").asDouble();
+                if (Double.isNaN(val) || Double.isInfinite(val)) {
+                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "non_finite_value", rawValue));
+                }
+
+                if (Math.abs(val - 100.0) < 1e-9) {
+                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "sensor_error_value_100", rawValue));
+                }
+                if (val < -30.0 || val > 60.0) {
+                    return KeyValue.pair(resolvedKey, ValidationResult.invalid(resolvedKey, "temperature_out_of_range", rawValue));
+                }
+
+                return KeyValue.pair(resolvedKey, ValidationResult.valid(resolvedKey, rawValue));
+            } catch (Exception ex) {
+                return KeyValue.pair(effectiveKey, ValidationResult.invalid(effectiveKey, "malformed_json", rawValue));
+            }
+        });
+
+        KStream<String, String> cleanStream = validatedStream
+                .filter((k, res) -> res != null && res.valid)
+                .map((k, res) -> {
+                    System.out.println("[CLEAN_READING] key=" + k + " payload=" + res.cleanJson);
+                    influxWriter.writeCleanReading(k, res.cleanJson);
+                    return KeyValue.pair(k, res.cleanJson);
+                });
+
+        cleanStream.to(cleanTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        // P2: Brojac gresaka i alarm praga
+        KStream<String, ValidationResult> invalidStream = validatedStream
+                .filter((k, res) -> res != null && !res.valid);
+
+        Serde<ValidationResult> validationSerde = new ValidationResultSerde();
+
+        KTable<String, Long> errorCounts = invalidStream
+                .groupByKey(Grouped.with(Serdes.String(), validationSerde))
+                .count(Materialized.as("sensor-error-counts-store"));
+
+        KStream<String, String> alertsStream = errorCounts.toStream()
+                .filter((k, count) -> count != null && count >= errorThreshold)
+                .map((k, count) -> {
+                    ObjectNode alert = MAPPER.createObjectNode();
+                    alert.put("key", k);
+                    alert.put("error_count", count);
+                    alert.put("threshold", errorThreshold);
+                    alert.put("alert", "SENSOR_ERROR_THRESHOLD_EXCEEDED");
+                    alert.put("timestamp", Instant.now().toString());
+                    String json = alert.toString();
+                    System.out.println("[ALERT] " + json);
+                    return KeyValue.pair(k, json);
+                });
+
+        alertsStream.to(alertTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        // P3: User settings KTable (key = user, value = JSON sa mode / target_temp)
+        KTable<String, String> userSettingsTable = builder.table(
+                settingsTopic,
+                Consumed.with(Serdes.String(), Serdes.String()),
+                Materialized.as("user-settings-store")
+        );
+
+        // P4: Actuate na ocitanjima temperature po user-u (salje komandu samo na promjeni stanja)
+        KStream<String, String> tempCleanByUser = cleanStream
+                .filter((k, json) -> {
+                    try {
+                        JsonNode n = MAPPER.readTree(json);
+                        String ev = n.hasNonNull("event_type") ? n.get("event_type").asText() : "temperature";
+                        return "temperature".equals(ev) && n.has("value") && n.get("value").isNumber();
+                    } catch (Exception e) {
+                        return false;
+                    }
+                })
+                .selectKey((k, json) -> extractUser(k, json));
+
+        String pumpStateStoreName = "heatpump-last-state-store";
+        builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(pumpStateStoreName),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+        );
+
+        KStream<String, String> commandStream = tempCleanByUser
+                .leftJoin(
+                        userSettingsTable,
+                        HeatPumpStreamsApp::buildJoinedPayload
+                )
+                .processValues(new ActuateProcessorSupplier(pumpStateStoreName), pumpStateStoreName)
+                .filter((k, cmdJson) -> cmdJson != null);
+
+        commandStream.to(commandsTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        // P5: Home Statistics (prosjek, min, max i broj ocitanja po user-u)
+        String statsStoreName = "home-stats-store";
+        builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(statsStoreName),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+        );
+
+        KStream<String, String> statsStream = tempCleanByUser
+                .processValues(new StatsProcessorSupplier(statsStoreName), statsStoreName)
+                .filter((k, statsJson) -> statsJson != null);
+
+        statsStream.to(statsTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        // P6: Energy Bill (procjena kWh i troska na osnovu ON/OFF komandi i rada pumpe)
+        String billStoreName = "energy-bill-store";
+        builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(billStoreName),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+        );
+
+        KStream<String, String> billStream = commandStream
+                .processValues(
+                        new EnergyBillProcessorSupplier(billStoreName, pumpPowerKw, pricePerKwh, reportIntervalHours),
+                        billStoreName
+                )
+                .filter((k, billJson) -> billJson != null);
+
+        billStream.to(billTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+        Topology topology = builder.build();
+        System.out.println("=== TOPOLOGY DESCRIBE ===");
+        System.out.println(topology.describe());
+        System.out.println("==========================");
+
+        KafkaStreams streams = new KafkaStreams(topology, props);
+        streams.setStateListener((newState, oldState) ->
+                System.out.println("[KAFKA_STREAMS_STATE] " + oldState + " -> " + newState)
+        );
+
+        streams.setUncaughtExceptionHandler(ex -> {
+        System.err.println("[KAFKA_STREAMS_UNCAUGHT_EXCEPTION] " + ex);
+        ex.printStackTrace(System.err);
+        return org.apache.kafka.streams.errors.StreamsUncaughtExceptionHandler.StreamThreadExceptionResponse.REPLACE_THREAD;
+        });
+
+        CountDownLatch latch = new CountDownLatch(1);
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("Shutting down KafkaStreams...");
+            streams.close();
+            latch.countDown();
+        }));
+
+        try {
+            streams.start();
+            latch.await();
+        } catch (Throwable e) {
+            e.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static String extractUser(String key, String json) {
+        try {
+            JsonNode n = MAPPER.readTree(json);
+            if (n.hasNonNull("user")) {
+                return n.get("user").asText();
+            }
+        } catch (Exception ignored) {
+        }
+        if (key != null && key.contains("/")) {
+            return key.split("/", 2)[0];
+        }
+        return (key != null && !key.isBlank()) ? key : "user1";
+    }
+
+    private static String buildJoinedPayload(String readingJson, String settingsJson) {
+        ObjectNode wrapper = MAPPER.createObjectNode();
+        try {
+            wrapper.set("reading", MAPPER.readTree(readingJson));
+        } catch (Exception e) {
+            wrapper.putNull("reading");
+        }
+        if (settingsJson != null && !settingsJson.isBlank()) {
+            try {
+                wrapper.set("settings", MAPPER.readTree(settingsJson));
+                return wrapper.toString();
+            } catch (Exception ignored) {
+            }
+        }
+        ObjectNode defaultSettings = MAPPER.createObjectNode();
+        defaultSettings.put("mode", "comfort");
+        defaultSettings.put("target_temp", 21.0);
+        wrapper.set("settings", defaultSettings);
+        return wrapper.toString();
+    }
+
+    public static class ActuateProcessorSupplier implements FixedKeyProcessorSupplier<String, String, String> {
+        private final String storeName;
+
+        public ActuateProcessorSupplier(String storeName) {
+            this.storeName = storeName;
+        }
+
+        @Override
+        public FixedKeyProcessor<String, String, String> get() {
+            return new FixedKeyProcessor<>() {
+                private FixedKeyProcessorContext<String, String> context;
+                private KeyValueStore<String, String> stateStore;
+
+                @Override
+                public void init(FixedKeyProcessorContext<String, String> context) {
+                    this.context = context;
+                    this.stateStore = context.getStateStore(storeName);
+                }
+
+                @Override
+                public void process(FixedKeyRecord<String, String> record) {
+                    String userKey = record.key();
+                    String joinedJson = record.value();
+                    try {
+                        JsonNode root = MAPPER.readTree(joinedJson);
+                        JsonNode reading = root.get("reading");
+                        JsonNode settings = root.get("settings");
+
+                        if (reading == null || !reading.has("value") || !reading.get("value").isNumber()) {
+                            return;
+                        }
+
+                        String room = reading.hasNonNull("room") ? reading.get("room").asText() : "unknown";
+                        String user = reading.hasNonNull("user") ? reading.get("user").asText() : userKey;
+                        double temp = reading.get("value").asDouble();
+
+                        String mode = (settings != null && settings.hasNonNull("mode"))
+                                ? settings.get("mode").asText().toLowerCase()
+                                : "comfort";
+
+                        double targetTemp;
+                        if (settings != null && settings.has("target_temp") && settings.get("target_temp").isNumber()) {
+                            targetTemp = settings.get("target_temp").asDouble();
+                        } else {
+                            targetTemp = switch (mode) {
+                                case "eco" -> 18.0;
+                                case "away" -> 15.0;
+                                default -> 21.0;
+                            };
+                        }
+
+                        boolean shouldTurnOn = (temp < ANTIFREEZE_TEMP) || (temp < targetTemp);
+                        String desiredState = shouldTurnOn ? "ON" : "OFF";
+                        String roomStateKey = user + "/" + room;
+                        String prevState = stateStore.get(roomStateKey);
+
+                        if (desiredState.equals(prevState)) {
+                            return;
+                        }
+
+                        stateStore.put(roomStateKey, desiredState);
+
+                        ObjectNode cmd = MAPPER.createObjectNode();
+                        cmd.put("user", user);
+                        cmd.put("room", room);
+                        cmd.put("command", desiredState);
+                        cmd.put("status", shouldTurnOn ? 1 : 0);
+                        cmd.put("mode", mode);
+                        cmd.put("temperature", temp);
+                        cmd.put("target_temp", targetTemp);
+                        cmd.put("reason", temp < ANTIFREEZE_TEMP ? "antifreeze_protection" : "mode_target_control");
+                        cmd.put("timestamp", Instant.now().toString());
+
+                        String out = cmd.toString();
+                        System.out.println("[ACTUATE] key=" + roomStateKey + " " + prevState + " -> " + desiredState + " cmd=" + out);
+                        context.forward(record.withValue(out));
+                    } catch (Exception e) {
+                        System.out.println("[ACTUATE_ERR] " + e.getMessage());
+                    }
+                }
+            };
+        }
+    }
+
+    public static class StatsProcessorSupplier implements FixedKeyProcessorSupplier<String, String, String> {
+        private final String storeName;
+
+        public StatsProcessorSupplier(String storeName) {
+            this.storeName = storeName;
+        }
+
+        @Override
+        public FixedKeyProcessor<String, String, String> get() {
+            return new FixedKeyProcessor<>() {
+                private FixedKeyProcessorContext<String, String> context;
+                private KeyValueStore<String, String> statsStore;
+
+                @Override
+                public void init(FixedKeyProcessorContext<String, String> context) {
+                    this.context = context;
+                    this.statsStore = context.getStateStore(storeName);
+                }
+
+                @Override
+                public void process(FixedKeyRecord<String, String> record) {
+                    String userKey = record.key();
+                    try {
+                        JsonNode reading = MAPPER.readTree(record.value());
+                        if (reading == null || !reading.has("value") || !reading.get("value").isNumber()) {
+                            return;
+                        }
+                        double temp = reading.get("value").asDouble();
+                        String room = reading.hasNonNull("room") ? reading.get("room").asText() : "unknown";
+
+                        String existing = statsStore.get(userKey);
+                        int count = 0;
+                        double sum = 0.0;
+                        Double minRaw = null;
+                        Double maxRaw = null;
+
+                        if (existing != null && !existing.isBlank()) {
+                            JsonNode prev = MAPPER.readTree(existing);
+                            count = prev.path("count").asInt(0);
+                            sum = prev.path("sum").asDouble(0.0);
+                            if (prev.has("min_raw") && prev.get("min_raw").isNumber()) {
+                                minRaw = prev.get("min_raw").asDouble();
+                            }
+                            if (prev.has("max_raw") && prev.get("max_raw").isNumber()) {
+                                maxRaw = prev.get("max_raw").asDouble();
+                            }
+                        }
+
+                        count += 1;
+                        sum += temp;
+                        minRaw = (minRaw == null) ? temp : Math.min(minRaw, temp);
+                        maxRaw = (maxRaw == null) ? temp : Math.max(maxRaw, temp);
+                        double avg = sum / count;
+
+                        ObjectNode updated = MAPPER.createObjectNode();
+                        updated.put("user", userKey);
+                        updated.put("last_room", room);
+                        updated.put("count", count);
+                        updated.put("sum", sum);
+                        updated.put("min_raw", minRaw);
+                        updated.put("max_raw", maxRaw);
+                        updated.put("avg_temp", Math.round(avg * 100.0) / 100.0);
+                        updated.put("min_temp", Math.round(minRaw * 100.0) / 100.0);
+                        updated.put("max_temp", Math.round(maxRaw * 100.0) / 100.0);
+                        updated.put("timestamp", Instant.now().toString());
+
+                        statsStore.put(userKey, updated.toString());
+                        String out = updated.toString();
+                        System.out.println("[STATS] key=" + userKey + " " + out);
+                        context.forward(record.withValue(out));
+                    } catch (Exception e) {
+                        System.out.println("[STATS_ERR] " + e.getMessage());
+                    }
+                }
+            };
+        }
+    }
+
+    public static class EnergyBillProcessorSupplier implements FixedKeyProcessorSupplier<String, String, String> {
+        private final String storeName;
+        private final double pumpPowerKw;
+        private final double pricePerKwh;
+        private final double reportIntervalHours;
+
+        public EnergyBillProcessorSupplier(String storeName, double pumpPowerKw, double pricePerKwh, double reportIntervalHours) {
+            this.storeName = storeName;
+            this.pumpPowerKw = pumpPowerKw;
+            this.pricePerKwh = pricePerKwh;
+            this.reportIntervalHours = reportIntervalHours;
+        }
+
+        @Override
+        public FixedKeyProcessor<String, String, String> get() {
+            return new FixedKeyProcessor<>() {
+                private FixedKeyProcessorContext<String, String> context;
+                private KeyValueStore<String, String> billStore;
+
+                @Override
+                public void init(FixedKeyProcessorContext<String, String> context) {
+                    this.context = context;
+                    this.billStore = context.getStateStore(storeName);
+                }
+
+                @Override
+                public void process(FixedKeyRecord<String, String> record) {
+                    String userKey = record.key();
+                    try {
+                        JsonNode cmd = MAPPER.readTree(record.value());
+                        String command = cmd.hasNonNull("command") ? cmd.get("command").asText() : "OFF";
+                        double kwhAdded = "ON".equalsIgnoreCase(command) ? (pumpPowerKw * reportIntervalHours) : 0.0;
+                        double costAdded = kwhAdded * pricePerKwh;
+
+                        double totalKwh = 0.0;
+                        double totalCost = 0.0;
+                        String existing = billStore.get(userKey);
+                        if (existing != null && !existing.isBlank()) {
+                            JsonNode prev = MAPPER.readTree(existing);
+                            totalKwh = prev.path("total_kwh").asDouble(0.0);
+                            totalCost = prev.path("total_cost").asDouble(0.0);
+                        }
+
+                        totalKwh += kwhAdded;
+                        totalCost += costAdded;
+
+                        ObjectNode bill = MAPPER.createObjectNode();
+                        bill.put("user", userKey);
+                        bill.put("last_command", command);
+                        bill.put("kwh_added", Math.round(kwhAdded * 1000.0) / 1000.0);
+                        bill.put("total_kwh", Math.round(totalKwh * 1000.0) / 1000.0);
+                        bill.put("price_per_kwh", pricePerKwh);
+                        bill.put("total_cost", Math.round(totalCost * 100.0) / 100.0);
+                        bill.put("timestamp", Instant.now().toString());
+
+                        billStore.put(userKey, bill.toString());
+                        String out = bill.toString();
+                        System.out.println("[BILL] key=" + userKey + " " + out);
+                        context.forward(record.withValue(out));
+                    } catch (Exception e) {
+                        System.out.println("[BILL_ERR] " + e.getMessage());
+                    }
+                }
+            };
+        }
+    }
+
+    public static class InfluxWriter {
+        private final String writeUrl;
+        private final String token;
+        private final HttpClient httpClient;
+
+        private InfluxWriter(String writeUrl, String token) {
+            this.writeUrl = writeUrl;
+            this.token = token;
+            this.httpClient = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(3))
+                    .build();
+        }
+
+        public static InfluxWriter fromEnv() {
+            String baseUrl = System.getenv().getOrDefault("INFLUXDB_URL", "").replaceAll("/+$", "");
+            String org = System.getenv().getOrDefault("INFLUXDB_ORG", "iot-org");
+            String bucket = System.getenv().getOrDefault("INFLUXDB_BUCKET", "iot-bucket");
+            String token = System.getenv().getOrDefault("INFLUXDB_TOKEN", "");
+            if (baseUrl.isBlank() || token.isBlank()) {
+                System.out.println("[INFLUX] Disabled (missing INFLUXDB_URL or INFLUXDB_TOKEN)");
+                return new InfluxWriter(null, null);
+            }
+            String url = baseUrl + "/api/v2/write?org=" + encode(org) + "&bucket=" + encode(bucket) + "&precision=ns";
+            return new InfluxWriter(url, token);
+        }
+
+        private static String encode(String s) {
+            return java.net.URLEncoder.encode(s, StandardCharsets.UTF_8);
+        }
+
+        private static String escapeTag(String s) {
+            if (s == null) return "unknown";
+            return s.replace("\\", "\\\\")
+                    .replace(" ", "\\ ")
+                    .replace(",", "\\,")
+                    .replace("=", "\\=");
+        }
+
+        public void writeCleanReading(String key, String cleanJson) {
+            if (writeUrl == null || token == null) {
+                return;
+            }
+            try {
+                JsonNode node = MAPPER.readTree(cleanJson);
+                String[] parts = key.split("/", 2);
+                String user = node.hasNonNull("user") ? node.get("user").asText() : (parts.length > 0 ? parts[0] : "unknown");
+                String room = node.hasNonNull("room") ? node.get("room").asText() : (parts.length > 1 ? parts[1] : "unknown");
+                String eventType = node.hasNonNull("event_type") ? node.get("event_type").asText() : "temperature";
+
+                String fieldPart;
+                if ("heatpump_status".equals(eventType) && node.has("status") && node.get("status").canConvertToInt()) {
+                    fieldPart = "status=" + node.get("status").asInt() + "i";
+                } else if (node.has("value") && node.get("value").isNumber()) {
+                    fieldPart = "value=" + node.get("value").asDouble();
+                } else {
+                    return;
+                }
+
+                long tsNanos = Instant.now().getEpochSecond() * 1_000_000_000L + Instant.now().getNano();
+                if (node.hasNonNull("timestamp")) {
+                    try {
+                        Instant parsed = OffsetDateTime.parse(node.get("timestamp").asText()).toInstant();
+                        tsNanos = parsed.getEpochSecond() * 1_000_000_000L + parsed.getNano();
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                String line = String.format(
+                        "clean_readings,user=%s,room=%s,event_type=%s %s %d",
+                        escapeTag(user),
+                        escapeTag(room),
+                        escapeTag(eventType),
+                        fieldPart,
+                        tsNanos
+                );
+
+                HttpRequest req = HttpRequest.newBuilder()
+                        .uri(URI.create(writeUrl))
+                        .timeout(Duration.ofSeconds(3))
+                        .header("Authorization", "Token " + token)
+                        .header("Content-Type", "text/plain; charset=utf-8")
+                        .POST(HttpRequest.BodyPublishers.ofString(line, StandardCharsets.UTF_8))
+                        .build();
+
+                HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                    System.out.println("[INFLUX_WARN] status=" + resp.statusCode() + " body=" + resp.body());
+                }
+            } catch (Exception e) {
+                System.out.println("[INFLUX_ERR] " + e.getMessage());
+            }
+        }
+    }
+
+    public static class ValidationResult {
+        public boolean valid;
+        public String key;
+        public String reason;
+        public String cleanJson;
+
+        public ValidationResult() {
+        }
+
+        private ValidationResult(boolean valid, String key, String reason, String cleanJson) {
+            this.valid = valid;
+            this.key = key;
+            this.reason = reason;
+            this.cleanJson = cleanJson;
+        }
+
+        static ValidationResult valid(String key, String json) {
+            return new ValidationResult(true, key, null, json);
+        }
+
+        static ValidationResult invalid(String key, String reason, String raw) {
+            System.out.println("[INVALID_READING] key=" + key + " reason=" + reason + " raw=" + raw);
+            return new ValidationResult(false, key, reason, null);
+        }
+    }
+
+    public static class ValidationResultSerde implements Serde<ValidationResult> {
+        @Override
+        public Serializer<ValidationResult> serializer() {
+            return (topic, data) -> {
+                if (data == null) {
+                    return null;
+                }
+                try {
+                    return MAPPER.writeValueAsBytes(data);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            };
+        }
+
+        @Override
+        public Deserializer<ValidationResult> deserializer() {
+            return (topic, bytes) -> {
+                if (bytes == null) {
+                    return null;
+                }
+                try {
+                    return MAPPER.readValue(new String(bytes, StandardCharsets.UTF_8), ValidationResult.class);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            };
+        }
+    }
+}
