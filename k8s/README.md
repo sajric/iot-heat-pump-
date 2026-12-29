@@ -1,5 +1,7 @@
 # Minikube deployment
 
+Each household has five sensors and a dedicated MQTT bridge. Sensor network policies require a CNI with NetworkPolicy support.
+
 The manifests use `emptyDir` for Kafka and InfluxDB data. The data is lost when
 their pods are replaced. Local application images are loaded into Minikube's
 Docker daemon and use `imagePullPolicy: Never`.
@@ -9,7 +11,7 @@ Run these commands from the repository root in Windows PowerShell.
 ## Start Minikube and build local images
 
 ```powershell
-minikube start
+minikube start --cni=calico
 minikube docker-env | Invoke-Expression
 
 docker build -t heatpump/streams-app:1.0 .\streams-app

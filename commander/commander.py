@@ -91,7 +91,10 @@ def publish_command(client, message):
     if isinstance(status, bool) or status not in (0, 1):
         raise ValueError("command status must be 0 or 1")
 
-    topic = room + "/heatpump"
+    user = message.key.decode("utf-8")
+    if not user or "/" in user or "/" in room or command.get("user", user) != user:
+        raise ValueError("invalid command destination")
+    topic = f"{user}/{room}/heatpump"
     payload = json.dumps({"status": int(status)})
     result = client.publish(topic, payload)
     if result.rc != mqtt.MQTT_ERR_SUCCESS:

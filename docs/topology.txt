@@ -1,3 +1,4 @@
+Historical v2 snapshot. In v3 only comfort feeds the global leaderboard.
 Topology output copied from `docker compose logs streams-app`.
 
 === TOPOLOGY DESCRIBE ===

@@ -118,17 +118,8 @@ def write_record(write_api, topic, key, data):
         if temperature is not None:
             fields["temperature"] = temperature
     elif topic == "leaderboard":
-        rows = {}
-        for cost_row in data.get("by_cost", []):
-            user = cost_row.get("user")
-            if user:
-                rows.setdefault(user, [{}, {}])[0] = cost_row
-        for comfort_row in data.get("by_comfort", []):
-            user = comfort_row.get("user")
-            if user:
-                rows.setdefault(user, [{}, {}])[1] = comfort_row
-        for cost_row, comfort_row in rows.values():
-            leaderboard_point(write_api, data, cost_row, comfort_row)
+        for row in data.get("by_comfort", []):
+            leaderboard_point(write_api, data, row)
         return
 
     if measurement is None or not fields:
@@ -143,21 +134,15 @@ def write_record(write_api, topic, key, data):
     logging.info("STORED %s key=%s measurement=%s", topic, key, measurement)
 
 
-def leaderboard_point(write_api, data, cost_row, comfort_row):
-    user = cost_row.get("user") or comfort_row.get("user")
+def leaderboard_point(write_api, data, comfort_row):
+    user = comfort_row.get("user")
     if not user:
         logging.warning("Skipping leaderboard row without user")
         return
     point = Point("leaderboard").tag("day", data.get("day") or "unknown").tag("user", user)
     fields = {}
-    rank_cost = numeric(cost_row, "rank", integer=True)
-    total_cost = numeric(cost_row, "total_cost")
     rank_comfort = numeric(comfort_row, "rank", integer=True)
     comfort_pct = numeric(comfort_row, "comfort_pct")
-    if rank_cost is not None:
-        fields["rank_cost"] = rank_cost
-    if total_cost is not None:
-        fields["total_cost"] = total_cost
     if rank_comfort is not None:
         fields["rank_comfort"] = rank_comfort
     if comfort_pct is not None:

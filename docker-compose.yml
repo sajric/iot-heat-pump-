@@ -1,4 +1,6 @@
-﻿services:
+name: heatpump-v3
+
+services:
   kafka-init:
     image: apache/kafka:3.8.0
     command:
@@ -22,12 +24,11 @@
       kafka:
         condition: service_healthy
     networks:
-      - internal_net
+      - cloud
 
   streams-app:
     build:
       context: ./streams-app
-    container_name: streams-app
     restart: unless-stopped
     depends_on:
       kafka:
@@ -37,10 +38,10 @@
       influxdb:
         condition: service_healthy
     networks:
-      - internal_net
+      - cloud
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      KAFKA_APPLICATION_ID: heatpump-streams-app-v2
+      KAFKA_APPLICATION_ID: heatpump-streams-app-v3
       KAFKA_RAW_TOPIC: raw-readings
       KAFKA_CLEAN_TOPIC: clean-readings
       KAFKA_ALERT_TOPIC: sensor-alerts
@@ -48,7 +49,7 @@
       ACTUATE_SLEEP_MS: "${ACTUATE_SLEEP_MS:-0}"
       NUM_STREAM_THREADS: "${NUM_STREAM_THREADS:-1}"
       MAX_POLL_INTERVAL_MS: "${MAX_POLL_INTERVAL_MS:-}"
-      LEADERBOARD_INTERVAL_SECONDS: "${LEADERBOARD_INTERVAL_SECONDS:-1440}"
+      LEADERBOARD_INTERVAL_SECONDS: "${LEADERBOARD_INTERVAL_SECONDS:-15}"
       INFLUXDB_URL: http://influxdb:8086
       INFLUXDB_ORG: iot-org
       INFLUXDB_BUCKET: iot-bucket
@@ -57,7 +58,6 @@
   streams-app-2:
     build:
       context: ./streams-app
-    container_name: streams-app-2
     profiles:
       - scaling
     restart: unless-stopped
@@ -69,10 +69,10 @@
       influxdb:
         condition: service_healthy
     networks:
-      - internal_net
+      - cloud
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      KAFKA_APPLICATION_ID: heatpump-streams-app-v2
+      KAFKA_APPLICATION_ID: heatpump-streams-app-v3
       KAFKA_RAW_TOPIC: raw-readings
       KAFKA_CLEAN_TOPIC: clean-readings
       KAFKA_ALERT_TOPIC: sensor-alerts
@@ -80,7 +80,7 @@
       ACTUATE_SLEEP_MS: "${ACTUATE_SLEEP_MS:-0}"
       NUM_STREAM_THREADS: "${NUM_STREAM_THREADS:-1}"
       MAX_POLL_INTERVAL_MS: "${MAX_POLL_INTERVAL_MS:-}"
-      LEADERBOARD_INTERVAL_SECONDS: "${LEADERBOARD_INTERVAL_SECONDS:-1440}"
+      LEADERBOARD_INTERVAL_SECONDS: "${LEADERBOARD_INTERVAL_SECONDS:-15}"
       INFLUXDB_URL: http://influxdb:8086
       INFLUXDB_ORG: iot-org
       INFLUXDB_BUCKET: iot-bucket
@@ -88,12 +88,13 @@
 
   mosquitto:
     image: eclipse-mosquitto:1.6.12
-    ports:
-      - "1883:1883"
     volumes:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     networks:
-      - internal_net
+      - cloud
+      - uplink1
+      - uplink2
+      - uplink3
     healthcheck:
       test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/version' -C 1 -W 2"]
       interval: 5s
@@ -103,9 +104,6 @@
 
   kafka:
     image: apache/kafka:3.8.0
-    container_name: kafka
-    ports:
-      - "9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -120,7 +118,7 @@
     volumes:
       - kafka_data:/var/lib/kafka/data
     networks:
-      - internal_net
+      - cloud
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
       interval: 10s
@@ -130,9 +128,6 @@
 
   influxdb:
     image: influxdb:2.7
-    container_name: influxdb
-    ports:
-      - "8086:8086"
     environment:
       DOCKER_INFLUXDB_INIT_MODE: setup
       DOCKER_INFLUXDB_INIT_USERNAME: admin
@@ -143,7 +138,7 @@
     volumes:
       - influxdb_data:/var/lib/influxdb2
     networks:
-      - internal_net
+      - cloud
     healthcheck:
       test: ["CMD", "influx", "ping", "--host", "http://localhost:8086"]
       interval: 10s
@@ -151,72 +146,245 @@
       retries: 12
       start_period: 10s
 
-  room1:
+  home1:
+    image: eclipse-mosquitto:1.6.12
+    volumes:
+      - ./mosquitto/home1.conf:/mosquitto/config/mosquitto.conf:ro
+    networks:
+      - lan1
+      - uplink1
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/version' -C 1 -W 2"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  user1-room1:
     build: sensor_temperature
     environment:
-      MQTT_HOST: mosquitto
+      MQTT_HOST: home1
       SENSOR_ROOM: room1
       SENSOR_TOPIC_DATA: room1/temperature
       SENSOR_TOPIC_STATUS: room1/heatpump
     depends_on:
-      mosquitto:
+      home1:
         condition: service_healthy
     networks:
-      - internal_net
+      - lan1
 
-  room2:
+  user1-room2:
     build: sensor_temperature
     environment:
-      MQTT_HOST: mosquitto
+      MQTT_HOST: home1
       SENSOR_ROOM: room2
       SENSOR_TOPIC_DATA: room2/temperature
       SENSOR_TOPIC_STATUS: room2/heatpump
     depends_on:
-      mosquitto:
+      home1:
         condition: service_healthy
     networks:
-      - internal_net
+      - lan1
 
-  room3:
+  user1-room3:
     build: sensor_temperature
     environment:
-      MQTT_HOST: mosquitto
+      MQTT_HOST: home1
       SENSOR_ROOM: room3
       SENSOR_TOPIC_DATA: room3/temperature
       SENSOR_TOPIC_STATUS: room3/heatpump
     depends_on:
-      mosquitto:
+      home1:
         condition: service_healthy
     networks:
-      - internal_net
+      - lan1
 
-  living_room:
+  user1-living_room:
     build: sensor_temperature
     environment:
-      MQTT_HOST: mosquitto
+      MQTT_HOST: home1
       SENSOR_ROOM: living_room
       SENSOR_TOPIC_DATA: living_room/temperature
       SENSOR_TOPIC_STATUS: living_room/heatpump
     depends_on:
-      mosquitto:
+      home1:
         condition: service_healthy
     networks:
-      - internal_net
+      - lan1
 
-  office:
+  user1-office:
     build: sensor_temperature
     environment:
-      MQTT_HOST: mosquitto
+      MQTT_HOST: home1
       SENSOR_ROOM: office
       SENSOR_TOPIC_DATA: office/temperature
       SENSOR_TOPIC_STATUS: office/heatpump
     depends_on:
-      mosquitto:
+      home1:
         condition: service_healthy
     networks:
-      - internal_net
+      - lan1
+
+  home2:
+    image: eclipse-mosquitto:1.6.12
+    volumes:
+      - ./mosquitto/home2.conf:/mosquitto/config/mosquitto.conf:ro
+    networks:
+      - lan2
+      - uplink2
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/version' -C 1 -W 2"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  user2-room1:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home2
+      SENSOR_ROOM: room1
+      SENSOR_TOPIC_DATA: room1/temperature
+      SENSOR_TOPIC_STATUS: room1/heatpump
+    depends_on:
+      home2:
+        condition: service_healthy
+    networks:
+      - lan2
+
+  user2-room2:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home2
+      SENSOR_ROOM: room2
+      SENSOR_TOPIC_DATA: room2/temperature
+      SENSOR_TOPIC_STATUS: room2/heatpump
+    depends_on:
+      home2:
+        condition: service_healthy
+    networks:
+      - lan2
+
+  user2-room3:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home2
+      SENSOR_ROOM: room3
+      SENSOR_TOPIC_DATA: room3/temperature
+      SENSOR_TOPIC_STATUS: room3/heatpump
+    depends_on:
+      home2:
+        condition: service_healthy
+    networks:
+      - lan2
+
+  user2-living_room:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home2
+      SENSOR_ROOM: living_room
+      SENSOR_TOPIC_DATA: living_room/temperature
+      SENSOR_TOPIC_STATUS: living_room/heatpump
+    depends_on:
+      home2:
+        condition: service_healthy
+    networks:
+      - lan2
+
+  user2-office:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home2
+      SENSOR_ROOM: office
+      SENSOR_TOPIC_DATA: office/temperature
+      SENSOR_TOPIC_STATUS: office/heatpump
+    depends_on:
+      home2:
+        condition: service_healthy
+    networks:
+      - lan2
+
+  home3:
+    image: eclipse-mosquitto:1.6.12
+    volumes:
+      - ./mosquitto/home3.conf:/mosquitto/config/mosquitto.conf:ro
+    networks:
+      - lan3
+      - uplink3
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/version' -C 1 -W 2"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  user3-room1:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home3
+      SENSOR_ROOM: room1
+      SENSOR_TOPIC_DATA: room1/temperature
+      SENSOR_TOPIC_STATUS: room1/heatpump
+    depends_on:
+      home3:
+        condition: service_healthy
+    networks:
+      - lan3
+
+  user3-room2:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home3
+      SENSOR_ROOM: room2
+      SENSOR_TOPIC_DATA: room2/temperature
+      SENSOR_TOPIC_STATUS: room2/heatpump
+    depends_on:
+      home3:
+        condition: service_healthy
+    networks:
+      - lan3
+
+  user3-room3:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home3
+      SENSOR_ROOM: room3
+      SENSOR_TOPIC_DATA: room3/temperature
+      SENSOR_TOPIC_STATUS: room3/heatpump
+    depends_on:
+      home3:
+        condition: service_healthy
+    networks:
+      - lan3
+
+  user3-living_room:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home3
+      SENSOR_ROOM: living_room
+      SENSOR_TOPIC_DATA: living_room/temperature
+      SENSOR_TOPIC_STATUS: living_room/heatpump
+    depends_on:
+      home3:
+        condition: service_healthy
+    networks:
+      - lan3
+
+  user3-office:
+    build: sensor_temperature
+    environment:
+      MQTT_HOST: home3
+      SENSOR_ROOM: office
+      SENSOR_TOPIC_DATA: office/temperature
+      SENSOR_TOPIC_STATUS: office/heatpump
+    depends_on:
+      home3:
+        condition: service_healthy
+    networks:
+      - lan3
 
   gateway:
+    restart: unless-stopped
     build: gateway
     environment:
       MQTT_HOST: mosquitto
@@ -235,7 +403,7 @@
       kafka-init:
         condition: service_completed_successfully
     networks:
-      - internal_net
+      - cloud
 
   commander:
     build: commander
@@ -250,7 +418,7 @@
       kafka-init:
         condition: service_completed_successfully
     networks:
-      - internal_net
+      - cloud
 
   storage:
     build: storage
@@ -269,11 +437,16 @@
       kafka-init:
         condition: service_completed_successfully
     networks:
-      - internal_net
+      - cloud
 
 networks:
-  internal_net:
-    driver: bridge
+  cloud: {internal: true}
+  lan1: {internal: true}
+  lan2: {internal: true}
+  lan3: {internal: true}
+  uplink1: {internal: true}
+  uplink2: {internal: true}
+  uplink3: {internal: true}
 
 volumes:
   kafka_data:
