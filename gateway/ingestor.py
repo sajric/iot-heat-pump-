@@ -12,7 +12,6 @@ from kafka import KafkaProducer
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 mqtt_host = os.environ.get("MQTT_HOST", "mosquitto")
-user_id = os.environ.get("USER_ID", "user1")
 kafka_bootstrap = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 raw_topic = os.environ.get("KAFKA_RAW_TOPIC", "raw-readings")
 
@@ -36,11 +35,9 @@ if influx_url and influx_token:
 
 def process_message(message):
     topic_parts = message.topic.split("/")
-    if len(topic_parts) < 2 or not topic_parts[-2]:
-        raise ValueError("topic must contain a room and event type")
-
-    room = "/".join(topic_parts[:-1])
-    event_type = topic_parts[-1]
+    if len(topic_parts) != 3 or not all(topic_parts):
+        raise ValueError("expected user/room/event")
+    user_id, room, event_type = topic_parts
     payload = json.loads(message.payload.decode("utf-8"))
 
     if event_type == "temperature":
@@ -108,7 +105,7 @@ def on_connect(client, userdata, flags, rc):
         logging.error("MQTT connection to %s failed with code %s", mqtt_host, rc)
         return
     logging.info("Connected to MQTT broker at %s", mqtt_host)
-    client.subscribe([("+/temperature", 1), ("+/heatpump", 1)])
+    client.subscribe([("+/+/temperature", 1), ("+/+/heatpump", 1)])
 
 
 def on_message(client, userdata, message):

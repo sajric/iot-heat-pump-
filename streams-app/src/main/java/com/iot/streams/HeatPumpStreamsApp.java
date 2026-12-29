@@ -345,9 +345,7 @@ public class HeatPumpStreamsApp {
                 )
         );
         // The single "all" key joins every user's scores; it is a deliberate global scalability bottleneck.
-        KStream<String, String> leaderboardInputs = billStream
-                .mapValues(value -> leaderboardEvent("cost", value))
-                .merge(comfortStream.mapValues(value -> leaderboardEvent("comfort", value)))
+        KStream<String, String> leaderboardInputs = comfortStream
                 .selectKey((key, value) -> "all")
                 .repartition(Repartitioned.with(Serdes.String(), Serdes.String()));
 
@@ -711,17 +709,6 @@ public class HeatPumpStreamsApp {
         };
     }
 
-    private static String leaderboardEvent(String type, String payload) {
-        try {
-            ObjectNode event = MAPPER.createObjectNode();
-            event.put("type", type);
-            event.set("data", MAPPER.readTree(payload));
-            return event.toString();
-        } catch (Exception e) {
-            throw new IllegalStateException("Could not format leaderboard input", e);
-        }
-    }
-
     public static class ActuateProcessorSupplier implements FixedKeyProcessorSupplier<String, String, String> {
         private final String storeName;
         private final long sleepMs;
@@ -1006,30 +993,14 @@ public class HeatPumpStreamsApp {
                 @Override
                 public KeyValue<String, String> transform(String key, String value) {
                     try {
-                        JsonNode event = MAPPER.readTree(value);
-                        JsonNode data = event.path("data");
-                        String type = event.path("type").asText();
+                        JsonNode data = MAPPER.readTree(value);
                         String user = data.path("user").asText();
                         String day = data.path("day").asText();
                         if (user.isBlank() || day.isBlank()) {
                             return null;
                         }
 
-                        String storeKey = day + "|" + user;
-                        ObjectNode updated = MAPPER.createObjectNode();
-                        String existing = leaderboardStore.get(storeKey);
-                        if (existing != null) {
-                            updated.setAll((ObjectNode) MAPPER.readTree(existing));
-                        }
-                        updated.put("day", day);
-                        updated.put("user", user);
-                        if ("cost".equals(type) && data.has("total_cost") && data.get("total_cost").isNumber()) {
-                            updated.put("total_cost", data.get("total_cost").asDouble());
-                        } else if ("comfort".equals(type) && data.has("comfort_pct")
-                                && data.get("comfort_pct").isNumber()) {
-                            updated.put("comfort_pct", data.get("comfort_pct").asDouble());
-                        }
-                        leaderboardStore.put(storeKey, updated.toString());
+                        leaderboardStore.put(day + "|" + user, value);
                     } catch (Exception e) {
                         System.err.println("[LEADERBOARD_ERR] " + e.getMessage());
                     }
@@ -1054,22 +1025,16 @@ public class HeatPumpStreamsApp {
                             return;
                         }
 
-                        java.util.List<JsonNode> costRanking = new java.util.ArrayList<>();
                         java.util.List<JsonNode> comfortRanking = new java.util.ArrayList<>();
                         for (JsonNode user : users) {
                             if (!latestDay.equals(user.path("day").asText())) {
                                 continue;
                             }
-                            if (user.path("total_cost").isNumber()) {
-                                costRanking.add(user);
-                            }
                             if (user.path("comfort_pct").isNumber()) {
                                 comfortRanking.add(user);
                             }
                         }
-                        costRanking.sort(java.util.Comparator
-                                .comparingDouble((JsonNode user) -> user.path("total_cost").asDouble())
-                                .thenComparing(user -> user.path("user").asText()));
+                        if (comfortRanking.size() < 2) return;
                         comfortRanking.sort(java.util.Comparator
                                 .comparingDouble((JsonNode user) -> user.path("comfort_pct").asDouble())
                                 .reversed()
@@ -1077,14 +1042,7 @@ public class HeatPumpStreamsApp {
 
                         ObjectNode result = MAPPER.createObjectNode();
                         result.put("day", latestDay);
-                        com.fasterxml.jackson.databind.node.ArrayNode byCost = result.putArray("by_cost");
-                        for (int i = 0; i < costRanking.size(); i++) {
-                            JsonNode user = costRanking.get(i);
-                            ObjectNode row = byCost.addObject();
-                            row.put("rank", i + 1);
-                            row.put("user", user.path("user").asText());
-                            row.put("total_cost", user.path("total_cost").asDouble());
-                        }
+                        result.put("metric", "comfort_pct");
                         com.fasterxml.jackson.databind.node.ArrayNode byComfort = result.putArray("by_comfort");
                         for (int i = 0; i < comfortRanking.size(); i++) {
                             JsonNode user = comfortRanking.get(i);

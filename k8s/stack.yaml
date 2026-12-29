@@ -308,7 +308,7 @@ spec:
             - name: KAFKA_BOOTSTRAP_SERVERS
               value: kafka:9092
             - name: KAFKA_APPLICATION_ID
-              value: heatpump-streams-app-v2
+              value: heatpump-streams-app-v3
             - name: KAFKA_RAW_TOPIC
               value: raw-readings
             - name: KAFKA_CLEAN_TOPIC
@@ -338,7 +338,7 @@ spec:
             - name: MAX_POLL_INTERVAL_MS
               value: ""
             - name: LEADERBOARD_INTERVAL_SECONDS
-              value: "1440"
+              value: "15"
             - name: HEATPUMP_POWER_KW
               value: "2.0"
             - name: ENERGY_PRICE_PER_KWH
@@ -394,8 +394,6 @@ spec:
           env:
             - name: MQTT_HOST
               value: mosquitto
-            - name: USER_ID
-              value: user1
             - name: KAFKA_BOOTSTRAP_SERVERS
               value: kafka:9092
             - name: KAFKA_RAW_TOPIC
@@ -501,20 +499,90 @@ spec:
                   name: influxdb-token
                   key: token
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: home1-config
+  namespace: heatpump
+data:
+  mosquitto.conf: |
+    listener 1883
+    allow_anonymous true
+    persistence false
+    connection home1
+    address mosquitto:1883
+    cleansession true
+    notifications false
+    topic +/temperature out 1 "" user1/
+    topic settings out 1 "" user1/
+    topic +/heatpump in 1 "" user1/
+    topic alerts in 1 "" user1/
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: room1
+  name: home1
   namespace: heatpump
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: room1
+      app: home1
   template:
     metadata:
       labels:
-        app: room1
+        app: home1
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: home1
+          image: eclipse-mosquitto:1.6.12
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mqtt
+              containerPort: 1883
+          readinessProbe:
+            tcpSocket:
+              port: 1883
+            periodSeconds: 5
+          volumeMounts:
+            - name: home1-config
+              mountPath: /mosquitto/config/mosquitto.conf
+              subPath: mosquitto.conf
+              readOnly: true
+      volumes:
+        - name: home1-config
+          configMap:
+            name: home1-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: home1
+  namespace: heatpump
+spec:
+  selector:
+    app: home1
+  ports:
+    - name: mqtt
+      port: 1883
+      targetPort: 1883
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user1-room1
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user1-room1
+  template:
+    metadata:
+      labels:
+        home: home1
+        app: user1-room1
     spec:
       enableServiceLinks: false
       containers:
@@ -523,7 +591,7 @@ spec:
           imagePullPolicy: Never
           env:
             - name: MQTT_HOST
-              value: mosquitto
+              value: home1
             - name: SENSOR_ROOM
               value: room1
             - name: SENSOR_TOPIC_DATA
@@ -534,17 +602,18 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: room2
+  name: user1-room2
   namespace: heatpump
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: room2
+      app: user1-room2
   template:
     metadata:
       labels:
-        app: room2
+        home: home1
+        app: user1-room2
     spec:
       enableServiceLinks: false
       containers:
@@ -553,7 +622,7 @@ spec:
           imagePullPolicy: Never
           env:
             - name: MQTT_HOST
-              value: mosquitto
+              value: home1
             - name: SENSOR_ROOM
               value: room2
             - name: SENSOR_TOPIC_DATA
@@ -564,17 +633,18 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: room3
+  name: user1-room3
   namespace: heatpump
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: room3
+      app: user1-room3
   template:
     metadata:
       labels:
-        app: room3
+        home: home1
+        app: user1-room3
     spec:
       enableServiceLinks: false
       containers:
@@ -583,7 +653,7 @@ spec:
           imagePullPolicy: Never
           env:
             - name: MQTT_HOST
-              value: mosquitto
+              value: home1
             - name: SENSOR_ROOM
               value: room3
             - name: SENSOR_TOPIC_DATA
@@ -613,7 +683,7 @@ spec:
           imagePullPolicy: Never
           env:
             - name: MQTT_HOST
-              value: mosquitto
+              value: home1
             - name: SENSOR_ROOM
               value: living_room
             - name: SENSOR_TOPIC_DATA
@@ -624,17 +694,18 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: office
+  name: user1-office
   namespace: heatpump
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: office
+      app: user1-office
   template:
     metadata:
       labels:
-        app: office
+        home: home1
+        app: user1-office
     spec:
       enableServiceLinks: false
       containers:
@@ -643,10 +714,516 @@ spec:
           imagePullPolicy: Never
           env:
             - name: MQTT_HOST
-              value: mosquitto
+              value: home1
             - name: SENSOR_ROOM
               value: office
             - name: SENSOR_TOPIC_DATA
               value: office/temperature
             - name: SENSOR_TOPIC_STATUS
               value: office/heatpump
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: home1-sensors
+  namespace: heatpump
+spec:
+  podSelector:
+    matchLabels: {home: home1}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: home1}
+      ports: [{protocol: TCP, port: 1883}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: home2-config
+  namespace: heatpump
+data:
+  mosquitto.conf: |
+    listener 1883
+    allow_anonymous true
+    persistence false
+    connection home2
+    address mosquitto:1883
+    cleansession true
+    notifications false
+    topic +/temperature out 1 "" user2/
+    topic settings out 1 "" user2/
+    topic +/heatpump in 1 "" user2/
+    topic alerts in 1 "" user2/
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: home2
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: home2
+  template:
+    metadata:
+      labels:
+        app: home2
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: home2
+          image: eclipse-mosquitto:1.6.12
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mqtt
+              containerPort: 1883
+          readinessProbe:
+            tcpSocket:
+              port: 1883
+            periodSeconds: 5
+          volumeMounts:
+            - name: home2-config
+              mountPath: /mosquitto/config/mosquitto.conf
+              subPath: mosquitto.conf
+              readOnly: true
+      volumes:
+        - name: home2-config
+          configMap:
+            name: home2-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: home2
+  namespace: heatpump
+spec:
+  selector:
+    app: home2
+  ports:
+    - name: mqtt
+      port: 1883
+      targetPort: 1883
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user2-room1
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user2-room1
+  template:
+    metadata:
+      labels:
+        home: home2
+        app: user2-room1
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home2
+            - name: SENSOR_ROOM
+              value: room1
+            - name: SENSOR_TOPIC_DATA
+              value: room1/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room1/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user2-room2
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user2-room2
+  template:
+    metadata:
+      labels:
+        home: home2
+        app: user2-room2
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home2
+            - name: SENSOR_ROOM
+              value: room2
+            - name: SENSOR_TOPIC_DATA
+              value: room2/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room2/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user2-room3
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user2-room3
+  template:
+    metadata:
+      labels:
+        home: home2
+        app: user2-room3
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home2
+            - name: SENSOR_ROOM
+              value: room3
+            - name: SENSOR_TOPIC_DATA
+              value: room3/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room3/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: living-room
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: living-room
+  template:
+    metadata:
+      labels:
+        app: living-room
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home2
+            - name: SENSOR_ROOM
+              value: living_room
+            - name: SENSOR_TOPIC_DATA
+              value: living_room/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: living_room/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user2-office
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user2-office
+  template:
+    metadata:
+      labels:
+        home: home2
+        app: user2-office
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home2
+            - name: SENSOR_ROOM
+              value: office
+            - name: SENSOR_TOPIC_DATA
+              value: office/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: office/heatpump
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: home2-sensors
+  namespace: heatpump
+spec:
+  podSelector:
+    matchLabels: {home: home2}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: home2}
+      ports: [{protocol: TCP, port: 1883}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: home3-config
+  namespace: heatpump
+data:
+  mosquitto.conf: |
+    listener 1883
+    allow_anonymous true
+    persistence false
+    connection home3
+    address mosquitto:1883
+    cleansession true
+    notifications false
+    topic +/temperature out 1 "" user3/
+    topic settings out 1 "" user3/
+    topic +/heatpump in 1 "" user3/
+    topic alerts in 1 "" user3/
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: home3
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: home3
+  template:
+    metadata:
+      labels:
+        app: home3
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: home3
+          image: eclipse-mosquitto:1.6.12
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mqtt
+              containerPort: 1883
+          readinessProbe:
+            tcpSocket:
+              port: 1883
+            periodSeconds: 5
+          volumeMounts:
+            - name: home3-config
+              mountPath: /mosquitto/config/mosquitto.conf
+              subPath: mosquitto.conf
+              readOnly: true
+      volumes:
+        - name: home3-config
+          configMap:
+            name: home3-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: home3
+  namespace: heatpump
+spec:
+  selector:
+    app: home3
+  ports:
+    - name: mqtt
+      port: 1883
+      targetPort: 1883
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user3-room1
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user3-room1
+  template:
+    metadata:
+      labels:
+        home: home3
+        app: user3-room1
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home3
+            - name: SENSOR_ROOM
+              value: room1
+            - name: SENSOR_TOPIC_DATA
+              value: room1/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room1/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user3-room2
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user3-room2
+  template:
+    metadata:
+      labels:
+        home: home3
+        app: user3-room2
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home3
+            - name: SENSOR_ROOM
+              value: room2
+            - name: SENSOR_TOPIC_DATA
+              value: room2/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room2/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user3-room3
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user3-room3
+  template:
+    metadata:
+      labels:
+        home: home3
+        app: user3-room3
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home3
+            - name: SENSOR_ROOM
+              value: room3
+            - name: SENSOR_TOPIC_DATA
+              value: room3/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: room3/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: living-room
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: living-room
+  template:
+    metadata:
+      labels:
+        app: living-room
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home3
+            - name: SENSOR_ROOM
+              value: living_room
+            - name: SENSOR_TOPIC_DATA
+              value: living_room/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: living_room/heatpump
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user3-office
+  namespace: heatpump
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: user3-office
+  template:
+    metadata:
+      labels:
+        home: home3
+        app: user3-office
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sensor
+          image: heatpump/sensor:1.0
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: home3
+            - name: SENSOR_ROOM
+              value: office
+            - name: SENSOR_TOPIC_DATA
+              value: office/temperature
+            - name: SENSOR_TOPIC_STATUS
+              value: office/heatpump
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: home3-sensors
+  namespace: heatpump
+spec:
+  podSelector:
+    matchLabels: {home: home3}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: home3}
+      ports: [{protocol: TCP, port: 1883}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]

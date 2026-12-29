@@ -14,7 +14,7 @@ $env:ACTUATE_SLEEP_MS = "500"
 $env:NUM_STREAM_THREADS = "1"
 docker compose up -d --force-recreate streams-app
 Start-Sleep -Seconds 90
-docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v2
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v3
 ```
 
 In Kafka consumer-group output, `LAG` is the number of records not yet
@@ -35,7 +35,7 @@ for this single-node setup:
 $env:NUM_STREAM_THREADS = "3"
 docker compose up -d --force-recreate streams-app
 Start-Sleep -Seconds 90
-docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v2
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v3
 ```
 
 Threads can process assigned tasks concurrently, but a thread still cannot
@@ -52,7 +52,7 @@ and environment as `streams-app`:
 ```powershell
 docker compose --profile scaling up -d streams-app-2
 docker compose ps streams-app streams-app-2
-docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v2
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v3
 ```
 
 Kafka Streams assigns the application's tasks across the two running
@@ -68,7 +68,7 @@ instance's logs:
 ```powershell
 docker compose stop streams-app
 Start-Sleep -Seconds 30
-docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v2
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group heatpump-streams-app-v3
 docker compose logs --tail 200 streams-app-2 | Select-String "RUNNING|restor|assigned|rebalance"
 ```
 
